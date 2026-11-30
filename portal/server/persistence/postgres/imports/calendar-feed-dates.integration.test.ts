@@ -20,9 +20,10 @@ import { feedEvent, feedSeries, preparedFeed } from "./calendar-feed-test-suppor
  * what the owner edited is never overwritten. Its own `_test` database, so it belongs to `corepack pnpm test:integration`.
  *
  * Dates are relative to a pinned clock (the sync reads from now forward): the series is a weekly Tuesday that starts on
- * the first Tuesday at least three days away. The clock is pinned to an instant where the UTC date and the Sydney date
- * differ (2026-11-07 14:00Z is already 2026-11-08 in Sydney), the day the horizon-edge test first failed on the real
- * clock: the sync reads "today" in the owner's zone, so a fixture derived from the UTC date lands a day early.
+ * the first Tuesday at least three days away. The clock is pinned to 14:00Z on the real UTC date, an instant where the
+ * UTC date and the Sydney date differ, as on the day the horizon-edge test first failed on the real clock: the sync reads
+ * "today" in the owner's zone, so a fixture derived from the UTC date lands a day early. The date must follow the real
+ * one because some queries read the database's clock (`CURRENT_TIMESTAMP`), which fake timers do not move.
  */
 
 config({ path: resolve(process.cwd(), "../.env"), quiet: true });
@@ -36,7 +37,7 @@ testUrl.pathname = `/${testDatabaseName}`;
 
 const ZONE = "Australia/Sydney";
 const STEM = "wk";
-const PINNED_NOW = new Date("2026-11-07T14:00:00Z");
+const PINNED_NOW = new Date(`${new Date().toISOString().slice(0, 10)}T14:00:00Z`);
 /** Today in the owner's zone, as the sync reads it (not the UTC date, which is a day behind here). */
 const today = () => localDateIn(PINNED_NOW, ZONE);
 function firstTuesdayFrom(date: string): string {
