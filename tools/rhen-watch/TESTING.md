@@ -154,6 +154,7 @@ Wait for the agent to stop (as in step 3), then `& $rw install`.
 | --- | --- | --- |
 | Titles | Switch between a document, a browser tab and another app, 10 s each. Run `& $rw timeline`. | One line per window title, with the time and how long. |
 | Screen text | Keep a window with readable text in front for 40 s. Run `& $rw timeline --at (Get-Date -Format HH:mm)`. | Its text under the line, with some reading mistakes. |
+| Other monitors | With two or more monitors, leave a different readable window on each for 40 s, then click between them. Run `& $rw timeline --at (Get-Date -Format HH:mm)`. | `[active on DISPLAYn]` on the line for the window in front, `not active:` lines for the others, moving as you click. |
 | Private window | Open an InPrivate or Private Browsing window for 20 s. | `[private window]`, and no title or text from it. |
 | Password manager | Open one that is in `content.skip_apps`. | `[skipped app]`, nothing from it. |
 | Secrets | Put a made-up line `password: not-a-real-one` in a text file and leave it in front for 40 s. | The text shows `password: [redacted]`. |
@@ -302,7 +303,7 @@ Do not file these as bugs. They are known and written down.
 
 - Gamepad and video input read as idle. Only keyboard and mouse count as input.
 - One browser is one app unless titles or screen text are on.
-- Screen text has reading mistakes, covers only the front window, and misses what was on screen between looks.
+- Screen text has reading mistakes, covers only the window in front and the top window of each other monitor, and misses what was on screen between looks.
 - Chrome's incognito windows cannot be told apart and are read like any other.
 - Redaction is pattern matching and can miss a secret.
 - Titles and screen text are Windows only.

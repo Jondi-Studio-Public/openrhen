@@ -3,21 +3,20 @@
 //! here writes to disk, sends input, restores a window or moves focus. The caller only names a window the engine
 //! allows: never a denylisted game.
 
-use std::hash::{Hash, Hasher};
 use std::ptr::null_mut;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{IMemoryBufferByteAccess, RO_INIT_MULTITHREADED, RoInitialize};
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow, SelectObject,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow, SelectObject,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
@@ -164,11 +163,32 @@ pub fn take() -> Option<ShotDone> {
     worker()?.done.lock().ok()?.try_recv().ok()
 }
 
+/// A window drawn into memory Windows lent us; given back when dropped.
 struct Picture {
     width: i32,
     height: i32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *const u8,
+}
+
+impl Picture {
     /// Blue, green, red, alpha, top row first.
-    bgra: Vec<u8>,
+    fn bgra(&self) -> &[u8] {
+        // The bitmap holds exactly this many bytes and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.bits, self.width as usize * self.height as usize * 4) }
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
 }
 
 fn unreadable(reason: impl Into<String>) -> Shot {
@@ -198,12 +218,11 @@ fn shoot(req: &ShotRequest, engine: &mut Option<OcrEngine>) -> Shot {
         return Shot::Gone;
     }
     // One colour all over: protected video, or a window that did not draw.
-    if picture.bgra.as_chunks::<4>().0.iter().all(|p| p[..3] == picture.bgra[..3]) {
+    let pixels = picture.bgra();
+    if pixels.as_chunks::<4>().0.iter().all(|p| p[..3] == pixels[..3]) {
         return unreadable("blank picture (protected, or not drawn)");
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    picture.bgra.hash(&mut hasher);
-    let hash = hasher.finish();
+    let hash = fingerprint(pixels);
     if req.last_hash == Some(hash) {
         return Shot::Unchanged;
     }
@@ -211,6 +230,14 @@ fn shoot(req: &ShotRequest, engine: &mut Option<OcrEngine>) -> Shot {
         Ok(text) => Shot::Text { text, hash },
         Err(e) => unreadable(format!("text recognition failed: {e}")),
     }
+}
+
+/// Tells one picture from the next. A 4K window is 33 MB and is compared at every look, so this takes it eight
+/// bytes at a time; nothing rests on it being hard to forge.
+fn fingerprint(pixels: &[u8]) -> u64 {
+    pixels.as_chunks::<8>().0.iter().fold(pixels.len() as u64, |h, chunk| {
+        (h.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(0x517c_c1b7_2722_0a95)
+    })
 }
 
 /// `Ok(None)`: the window has no useful size.
@@ -248,34 +275,51 @@ fn capture(hwnd: HWND) -> Result<Option<Picture>, String> {
             return Err("no memory to draw into".into());
         }
         let previous = SelectObject(dc, bitmap);
-        let drawn = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
-        GdiFlush();
-        let bgra = drawn.then(|| std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4).to_vec());
-        SelectObject(dc, previous);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-        match bgra {
-            Some(bgra) => Ok(Some(Picture { width, height, bgra })),
-            None => Err("the window refused to draw".into()),
+        let picture = Picture {
+            width,
+            height,
+            dc,
+            bitmap,
+            previous,
+            bits: bits as *const u8,
+        };
+        if PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) == 0 {
+            return Err("the window refused to draw".into());
         }
+        GdiFlush();
+        Ok(Some(picture))
     }
 }
 
-/// Shrink to the largest side the recogniser takes, by keeping every nth pixel.
-fn fit(p: Picture, max: i32) -> Picture {
-    let step = (p.width.max(p.height) + max - 1) / max;
-    if step <= 1 {
-        return p;
-    }
-    let (width, height) = (p.width / step, p.height / step);
-    let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let at = ((y * step) as usize * p.width as usize + (x * step) as usize) * 4;
-            bgra.extend_from_slice(&p.bgra[at..at + 4]);
+/// Copy the picture into a bitmap the recogniser takes, shrinking one larger than its largest side by keeping
+/// every nth pixel.
+fn bitmap_of(picture: &Picture, max: i32) -> windows::core::Result<SoftwareBitmap> {
+    let step = ((picture.width.max(picture.height) + max - 1) / max).max(1) as usize;
+    let (width, height) = (picture.width as usize / step, picture.height as usize / step);
+    let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, width as i32, height as i32)?;
+    {
+        let locked = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
+        let plane = locked.GetPlaneDescription(0)?;
+        let reference = locked.CreateReference()?;
+        let (mut data, mut size) = (null_mut::<u8>(), 0u32);
+        unsafe { reference.cast::<IMemoryBufferByteAccess>()?.GetBuffer(&mut data, &mut size)? };
+        // The pointer is good until the reference and the lock are dropped at the end of this block.
+        let target = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
+        let source = picture.bgra();
+        for y in 0..height {
+            let from = y * step * picture.width as usize * 4;
+            let to = plane.StartIndex as usize + y * plane.Stride as usize;
+            let row = &mut target[to..to + width * 4];
+            for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let at = from + x * step * 4;
+                // PrintWindow leaves the alpha byte at zero, which reads as fully transparent.
+                *pixel = [source[at], source[at + 1], source[at + 2], 255];
+            }
         }
+        reference.Close()?;
+        locked.Close()?;
     }
-    Picture { width, height, bgra }
+    Ok(bitmap)
 }
 
 fn recognise(picture: Picture, engine: &mut Option<OcrEngine>) -> Result<String, String> {
@@ -290,15 +334,8 @@ fn recognise(picture: Picture, engine: &mut Option<OcrEngine>) -> Result<String,
         return Err("no text recognition".into());
     };
     let max = OcrEngine::MaxImageDimension().map_err(say)?;
-    let mut picture = fit(picture, i32::try_from(max).unwrap_or(i32::MAX).max(1));
-    // PrintWindow leaves the alpha byte at zero, which reads as fully transparent.
-    for alpha in picture.bgra.iter_mut().skip(3).step_by(4) {
-        *alpha = 255;
-    }
-    let writer = DataWriter::new().map_err(say)?;
-    writer.WriteBytes(&picture.bgra).map_err(say)?;
-    let buffer = writer.DetachBuffer().map_err(say)?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, picture.width, picture.height).map_err(say)?;
+    let bitmap = bitmap_of(&picture, i32::try_from(max).unwrap_or(i32::MAX).max(1)).map_err(say)?;
+    // The drawing is as large again as the bitmap: give it back before the recogniser takes its own memory.
     drop(picture);
     let result = engine.RecognizeAsync(&bitmap).map_err(say)?.join().map_err(say)?;
     let mut text = String::new();
@@ -306,6 +343,8 @@ fn recognise(picture: Picture, engine: &mut Option<OcrEngine>) -> Result<String,
         text.push_str(&line.Text().map_err(say)?.to_string());
         text.push('\n');
     }
+    // Free the pixels now rather than when the object is collected.
+    bitmap.Close().map_err(say)?;
     Ok(text)
 }
 

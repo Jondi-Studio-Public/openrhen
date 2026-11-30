@@ -84,18 +84,19 @@ Retention is `permanent` by default; set `[retention] events = 90` (days) to del
 The program name says which app was in front, not what you were doing in it. Two settings, both off until you turn them on (Windows only), record that:
 
 ```powershell
-rhen-watch config set collectors.title true   # the title of the window in front
-rhen-watch config set collectors.ocr true     # the text on the window in front
+rhen-watch config set collectors.title true   # window titles
+rhen-watch config set collectors.ocr true     # the text on those windows
 rhen-watch stop; rhen-watch install           # or Restart recording in the settings window, where both are checkboxes
 ```
 
+- **Which windows**: the window in front, which marks its monitor as the active one, and the window on top of each other monitor, saved as not active. Rows name the monitor as Windows does (`DISPLAY1`).
 - **Titles** are written when they change (spinners are stripped, and a title that keeps changing is written at most every 3 s).
-- **Screen text** is read from the front window only, with the text recognition built into Windows: 2 s after you switch window or the title changes, then every `content.interval_secs` (30) while it stays, half as often while idle. An unchanged picture is not read again, and text that is nearly the same as the last is not written again. The picture is held in memory and dropped; no image is ever written to disk.
-- **Never read**: anything while a listed game is in front, while paused, locked, asleep or with the display off; programs in `content.skip_apps` (common password managers and the Windows sign-in prompt by default); InPrivate and Private Browsing windows. These last two leave a `withheld` row. A full screen Direct3D program, a window that is not responding and a picture that is all one colour leave an `unreadable` row.
+- **Screen text** is read one window at a time, with the text recognition built into Windows: 2 s after a window or title change, then every `content.interval_secs` (30) for the window in front and a quarter as often for the other monitors, half as often again while idle. An unchanged picture is not read again, and text that is nearly the same as the last is not written again. The picture is held in memory and dropped; no image is ever written to disk.
+- **Never read**: a listed game on any monitor; anything at all while a listed game or a program that cannot be named is in front, while paused, locked, asleep or with the display off; programs in `content.skip_apps` (common password managers and the Windows sign-in prompt by default); InPrivate and Private Browsing windows. These last two leave a `withheld` row. A full screen Direct3D program, a window that is not responding and a picture that is all one colour leave an `unreadable` row.
 - **Removed before writing**: private keys, access tokens, labelled passwords and codes, payment card numbers, long random strings, and the query, fragment and sign-in parts of web addresses. This is pattern matching, some of it on text read from pixels, so **it can miss**.
-- **Where it goes**: the `content` table in `activity.db` on this PC. Nothing is sent anywhere. `report` lists the titles longest in front; `timeline` shows them in order, and `--text` or `--at HH:MM` shows the screen text too. `wipe --yes` deletes it with the rest.
+- **Where it goes**: the `content` table in `activity.db` on this PC. Nothing is sent anywhere. `report` lists the titles longest in front; `timeline` shows them in order, with the other monitors under each line, and `--text` or `--at HH:MM` shows the screen text too. `wipe --yes` deletes it with the rest.
 
-Treat the database as you would a record of your screen. Anything shown in a normal window can be in it: messages, documents, other people's words. Chrome's incognito windows cannot be told apart on Windows and are read like any other, so add a program to `content.skip_apps` or pause from the tray when that matters. A game that is not on the list and runs in a window is read like any other program.
+Treat the database as you would a record of your screen. Anything shown in a normal window can be in it: messages, documents, other people's words. Chrome's incognito windows cannot be told apart on Windows and are read like any other, so add a program to `content.skip_apps` or pause from the tray when that matters. A game that is not on the list and runs in a window is read like any other program. A program on a second monitor is read even though you may not be looking at it.
 
 ## Categories and "your day at the PC"
 

@@ -46,9 +46,9 @@ pub struct Collectors {
     pub idle: bool,
     pub session: bool,
     pub power: bool,
-    /// The title of the window in front (Windows). Needs `foreground`.
+    /// Window titles: the one in front and the one on top of each other monitor (Windows). Needs `foreground`.
     pub title: bool,
-    /// The text on the window in front, read by the OCR built into Windows. Needs `foreground`.
+    /// The text on those windows, read by the OCR built into Windows. Needs `foreground`.
     pub ocr: bool,
 }
 
@@ -200,8 +200,8 @@ idle = true         # idle intervals, and the per-minute input tally; needs fore
 session = true      # lock, unlock, logon, logoff, remote sessions
 power = true        # suspend, resume, display on/off, AC/battery
 # What was in front, not only which program (Windows). Both need foreground = true and are off until you turn them on.
-title = false       # the title of the window in front
-ocr = false         # the text on the window in front, read on this computer; pictures are never saved
+title = false       # window titles: in front, and on top of each other monitor
+ocr = false         # the text on those windows, read on this computer; pictures are never saved
 
 [retention]
 # "permanent" keeps everything. A number of days deletes older closed rows once a day.
@@ -211,7 +211,7 @@ input_buckets = "permanent"
 content = "permanent"     # window titles and screen text
 
 [content]
-interval_secs = 30   # seconds between looks at an unchanged window (twice this while idle)
+interval_secs = 30   # seconds between looks at the window in front (x4 for other monitors, x2 while idle)
 # Programs whose title and screen are never read.
 skip_apps = ["1password.exe", "bitwarden.exe", "credentialuibroker.exe", "dashlane.exe", "enpass.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe", "protonpass.exe"]
 

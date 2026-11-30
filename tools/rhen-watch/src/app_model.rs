@@ -437,8 +437,9 @@ pub fn settings_writes(p: &SettingsPlan) -> Vec<(&'static str, String)> {
 /// The labels of the two reading boxes on the Settings tab, and the line under them.
 pub const TITLE_LABEL: &str = "Record window titles";
 pub const OCR_LABEL: &str = "Record the text on screen";
-pub const READING_NOTE: &str = "Only the window in front, read on this PC. Pictures are never saved. Nothing is read while a \
-                                listed game is in front. Passwords and keys are removed where recognised.";
+pub const READING_NOTE: &str = "The window in front and the window on top of each other monitor, read on this PC. Pictures \
+                                are never saved. A listed game is never read, and nothing is while one is in front. \
+                                Passwords and keys are removed where recognised.";
 
 // ---- the Apps tab ----
 

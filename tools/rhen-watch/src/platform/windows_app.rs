@@ -253,7 +253,7 @@ fn controls() -> Vec<Ctl> {
             "STATIC",
             app_model::READING_NOTE,
             label,
-            (36, 278, 588, 40),
+            (36, 278, 588, 52),
         ),
         ctl(IDC_APPLY, TAB_SETTINGS, "BUTTON", "Apply", push, (16, 332, 110, 28)),
         ctl(
