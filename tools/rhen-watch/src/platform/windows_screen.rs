@@ -1,0 +1,387 @@
+//! Reading the window in front: its title, and (on its own thread) the text on it. The window is asked to draw
+//! itself into memory (`PrintWindow`) and the text recogniser built into Windows reads that picture. Nothing
+//! here writes to disk, sends input, restores a window or moves focus. The caller only names a window the engine
+//! allows: never a denylisted game.
+
+use std::hash::{Hash, Hasher};
+use std::ptr::null_mut;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
+    SelectObject,
+};
+use windows_sys::Win32::Storage::Xps::PrintWindow;
+use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, GetWindowTextW, IsHungAppWindow, IsIconic, IsWindowVisible,
+};
+
+use crate::content::{Shot, ShotDone, ShotRequest};
+
+/// Draw the window's real content, including what the graphics card composes (browsers, Electron apps).
+const PW_RENDERFULLCONTENT: u32 = 2;
+/// Bigger than any real window; a guard against a nonsense rectangle.
+const MAX_SIDE: i32 = 16_384;
+const MIN_SIDE: i32 = 50;
+
+pub fn in_front(window: usize) -> bool {
+    window != 0 && unsafe { GetForegroundWindow() } == window as HWND
+}
+
+/// The window's caption, from Windows' own copy: no message is sent to the program.
+pub fn title(window: usize) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetWindowTextW(window as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+struct Worker {
+    requests: SyncSender<ShotRequest>,
+    done: Mutex<Receiver<ShotDone>>,
+}
+
+/// One thread, one request at a time: a program that hangs while drawing holds up only this thread.
+fn worker() -> Option<&'static Worker> {
+    static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (requests, rx) = sync_channel::<ShotRequest>(1);
+            let (tx, done) = sync_channel::<ShotDone>(4);
+            let spawned = std::thread::Builder::new().name("rhen-watch-screen".into()).spawn(move || {
+                // Already initialised is fine; a real failure shows up as the recogniser failing.
+                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                let mut engine: Option<OcrEngine> = None;
+                while let Ok(req) = rx.recv() {
+                    let started = Instant::now();
+                    let shot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shoot(&req, &mut engine))).unwrap_or_else(|_| {
+                        Shot::Unreadable {
+                            reason: "the reader failed".into(),
+                        }
+                    });
+                    let took_ms = started.elapsed().as_millis() as i64;
+                    if tx
+                        .send(ShotDone {
+                            seq: req.seq,
+                            shot,
+                            took_ms,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            spawned.ok().map(|_| Worker {
+                requests,
+                done: Mutex::new(done),
+            })
+        })
+        .as_ref()
+}
+
+pub fn start(req: ShotRequest) -> bool {
+    worker().is_some_and(|w| w.requests.try_send(req).is_ok())
+}
+
+pub fn take() -> Option<ShotDone> {
+    worker()?.done.lock().ok()?.try_recv().ok()
+}
+
+struct Picture {
+    width: i32,
+    height: i32,
+    /// Blue, green, red, alpha, top row first.
+    bgra: Vec<u8>,
+}
+
+fn unreadable(reason: impl Into<String>) -> Shot {
+    Shot::Unreadable { reason: reason.into() }
+}
+
+fn shoot(req: &ShotRequest, engine: &mut Option<OcrEngine>) -> Shot {
+    let hwnd = req.window as HWND;
+    if !in_front(req.window) || unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 } {
+        return Shot::Gone;
+    }
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return unreadable("the window is not responding");
+    }
+    // A game that has taken over the screen is left alone, whether or not it is on the denylist.
+    let mut state = 0;
+    if unsafe { SHQueryUserNotificationState(&mut state) } >= 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN {
+        return unreadable("a full screen game or video");
+    }
+    let picture = match capture(hwnd) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Shot::Gone,
+        Err(e) => return unreadable(e),
+    };
+    if !in_front(req.window) {
+        return Shot::Gone;
+    }
+    // One colour all over: protected video, or a window that did not draw.
+    if picture.bgra.as_chunks::<4>().0.iter().all(|p| p[..3] == picture.bgra[..3]) {
+        return unreadable("blank picture (protected, or not drawn)");
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    picture.bgra.hash(&mut hasher);
+    let hash = hasher.finish();
+    if req.last_hash == Some(hash) {
+        return Shot::Unchanged;
+    }
+    match recognise(picture, engine) {
+        Ok(text) => Shot::Text { text, hash },
+        Err(e) => unreadable(format!("text recognition failed: {e}")),
+    }
+}
+
+/// `Ok(None)`: the window has no useful size.
+fn capture(hwnd: HWND) -> Result<Option<Picture>, String> {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return Ok(None);
+    }
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    if !(MIN_SIDE..=MAX_SIDE).contains(&width) || !(MIN_SIDE..=MAX_SIDE).contains(&height) {
+        return Ok(None);
+    }
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    // Negative: the top row comes first.
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return Err("no memory to draw into".into());
+        }
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return Err("no memory to draw into".into());
+        }
+        let previous = SelectObject(dc, bitmap);
+        let drawn = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT) != 0;
+        GdiFlush();
+        let bgra = drawn.then(|| std::slice::from_raw_parts(bits as *const u8, width as usize * height as usize * 4).to_vec());
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        match bgra {
+            Some(bgra) => Ok(Some(Picture { width, height, bgra })),
+            None => Err("the window refused to draw".into()),
+        }
+    }
+}
+
+/// Shrink to the largest side the recogniser takes, by keeping every nth pixel.
+fn fit(p: Picture, max: i32) -> Picture {
+    let step = (p.width.max(p.height) + max - 1) / max;
+    if step <= 1 {
+        return p;
+    }
+    let (width, height) = (p.width / step, p.height / step);
+    let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * step) as usize * p.width as usize + (x * step) as usize) * 4;
+            bgra.extend_from_slice(&p.bgra[at..at + 4]);
+        }
+    }
+    Picture { width, height, bgra }
+}
+
+fn recognise(picture: Picture, engine: &mut Option<OcrEngine>) -> Result<String, String> {
+    let say = |e: windows::core::Error| e.message().to_string();
+    if engine.is_none() {
+        *engine = Some(
+            OcrEngine::TryCreateFromUserProfileLanguages()
+                .map_err(|e| format!("no text recognition for your Windows languages ({})", e.message()))?,
+        );
+    }
+    let Some(engine) = engine.as_ref() else {
+        return Err("no text recognition".into());
+    };
+    let max = OcrEngine::MaxImageDimension().map_err(say)?;
+    let mut picture = fit(picture, i32::try_from(max).unwrap_or(i32::MAX).max(1));
+    // PrintWindow leaves the alpha byte at zero, which reads as fully transparent.
+    for alpha in picture.bgra.iter_mut().skip(3).step_by(4) {
+        *alpha = 255;
+    }
+    let writer = DataWriter::new().map_err(say)?;
+    writer.WriteBytes(&picture.bgra).map_err(say)?;
+    let buffer = writer.DetachBuffer().map_err(say)?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, picture.width, picture.height).map_err(say)?;
+    drop(picture);
+    let result = engine.RecognizeAsync(&bitmap).map_err(say)?.join().map_err(say)?;
+    let mut text = String::new();
+    for line in result.Lines().map_err(say)? {
+        text.push_str(&line.Text().map_err(say)?.to_string());
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, UpdateWindow};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
+        WM_SETFONT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    /// (processor milliseconds, working set bytes, peak working set bytes) of this process.
+    fn cost() -> (u64, usize, usize) {
+        unsafe {
+            let mut times = [std::mem::zeroed::<windows_sys::Win32::Foundation::FILETIME>(); 4];
+            let [c, e, k, u] = &mut times;
+            GetProcessTimes(GetCurrentProcess(), c, e, k, u);
+            let ticks = |f: &windows_sys::Win32::Foundation::FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+            let mut memory: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            memory.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, memory.cb);
+            ((ticks(k) + ticks(u)) / 10_000, memory.WorkingSetSize, memory.PeakWorkingSetSize)
+        }
+    }
+
+    /// A window holding `body`, off every screen and never activated, until told to stop.
+    fn own_window(body: &str, width: i32, height: i32, made: &SyncSender<usize>, stop: &AtomicBool) {
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                wide("STATIC").as_ptr(),
+                wide(body).as_ptr(),
+                WS_POPUP,
+                -20_000,
+                0,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let font = CreateFontW(-28, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+            made.send(hwnd as usize).expect("the test is waiting");
+            while !stop.load(Ordering::Relaxed) {
+                let mut message: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            DestroyWindow(hwnd);
+            DeleteObject(font);
+        }
+    }
+
+    /// The real picture and text recognition, on a window made here: off every screen, never activated, holding
+    /// made-up text. Needs a Windows with a text recognition language, so it runs by hand:
+    /// `cargo test --release reads_its_own_window -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs Windows text recognition; run by hand"]
+    fn reads_its_own_window() {
+        const WORDS: [&str; 8] = [
+            "orchard", "lantern", "bicycle", "harbour", "pancake", "umbrella", "mountain", "teaspoon",
+        ];
+        const READS: u32 = 20;
+        let body: String = (0..30)
+            .map(|i| {
+                format!(
+                    "Line {i}: the {} sits beside the {} near the {}.\n",
+                    WORDS[i % 8],
+                    WORDS[(i + 3) % 8],
+                    WORDS[(i + 5) % 8]
+                )
+            })
+            .collect();
+        let mut results = Vec::new();
+        // A modest window, then one covering a 4K screen.
+        for (width, height) in [(1600, 1200), (3840, 2160)] {
+            // The window lives on its own thread with its own message loop, as another program's would.
+            let stop = Arc::new(AtomicBool::new(false));
+            let (made, window) = sync_channel(1);
+            let owner = {
+                let (stop, body) = (stop.clone(), body.clone());
+                std::thread::spawn(move || own_window(&body, width, height, &made, &stop))
+            };
+            let hwnd = window.recv().expect("a window") as HWND;
+            // Let the window finish painting before the first picture of it.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(title(hwnd as usize).is_some_and(|t| t.starts_with("Line 0:")));
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            let (_, before, _) = cost();
+            let mut engine = None;
+            // A plain window can be pictured while it is still drawing, so one read may be partial.
+            let (mut text, mut found, mut whole) = (String::new(), 0, 0);
+            let (mut capture_ms, mut read_ms) = (0, 0);
+            let (cpu_start, _, _) = cost();
+            for _ in 0..READS {
+                let started = Instant::now();
+                let picture = capture(hwnd).expect("a picture").expect("a size");
+                capture_ms += started.elapsed().as_millis();
+                let started = Instant::now();
+                let read = recognise(picture, &mut engine).expect("text");
+                read_ms += started.elapsed().as_millis();
+                let lower = read.to_lowercase();
+                let words: usize = WORDS.iter().map(|w| lower.matches(w).count()).sum();
+                whole += u32::from(words >= 80);
+                if words >= found {
+                    (text, found) = (read, words);
+                }
+            }
+            let (cpu_end, after, peak) = cost();
+            stop.store(true, Ordering::Relaxed);
+            owner.join().expect("the window thread");
+            let cpu = (cpu_end - cpu_start) / u64::from(READS);
+            println!(
+                "best read found {found} of 90 made-up words; {whole} of {READS} reads were whole ({} characters)",
+                text.len()
+            );
+            println!(
+                "per look: picture {} ms, reading {} ms, processor {cpu} ms",
+                capture_ms / u128::from(READS),
+                read_ms / u128::from(READS)
+            );
+            println!(
+                "{width}x{height} working set: {} MB before, {} MB after, {} MB peak so far",
+                before / 1_048_576,
+                after / 1_048_576,
+                peak / 1_048_576
+            );
+            println!("one look every 30 s costs {:.3} % of one core", cpu as f64 / 300.0);
+            results.push((width, found, text));
+        }
+        for (width, found, text) in results {
+            assert!(found >= 80, "{width} wide, {found}: {text}");
+        }
+    }
+}

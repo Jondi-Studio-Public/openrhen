@@ -46,9 +46,9 @@ pub struct Collectors {
     pub idle: bool,
     pub session: bool,
     pub power: bool,
-    /// Window titles. Not built yet; setting it is an error so nobody believes it is recording.
+    /// The title of the window in front (Windows). Needs `foreground`.
     pub title: bool,
-    /// Screen text by OCR. Not built yet, same rule.
+    /// The text on the window in front, read by the OCR built into Windows. Needs `foreground`.
     pub ocr: bool,
 }
 
@@ -71,6 +71,8 @@ pub struct RetentionCfg {
     pub events: Retention,
     pub metrics: Retention,
     pub input_buckets: Retention,
+    /// Window titles and screen text.
+    pub content: Retention,
 }
 
 impl Default for RetentionCfg {
@@ -79,6 +81,7 @@ impl Default for RetentionCfg {
             events: Retention::Word("permanent".into()),
             metrics: Retention::Word("permanent".into()),
             input_buckets: Retention::Word("permanent".into()),
+            content: Retention::Word("permanent".into()),
         }
     }
 }
@@ -111,6 +114,38 @@ impl Default for Derive {
     }
 }
 
+/// How titles and screen text are read, when `collectors.title` or `collectors.ocr` is on.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContentCfg {
+    /// Seconds between looks at an unchanged window (twice this while idle).
+    pub interval_secs: u32,
+    /// Programs whose title and screen are never read.
+    pub skip_apps: Vec<String>,
+}
+
+/// Password managers and the Windows sign-in prompt.
+pub const DEFAULT_SKIP_APPS: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "credentialuibroker.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "lastpass.exe",
+    "protonpass.exe",
+];
+
+impl Default for ContentCfg {
+    fn default() -> Self {
+        Self {
+            interval_secs: 30,
+            skip_apps: DEFAULT_SKIP_APPS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -120,6 +155,7 @@ pub struct Config {
     /// Extra executables (file names) to leave completely alone, on top of the built-in game list.
     pub extra_games: Vec<String>,
     pub derive: Derive,
+    pub content: ContentCfg,
     /// The retired `[categories]` table, kept only to detect it (it moved to `categories.toml`).
     pub categories: Option<toml::Value>,
 }
@@ -132,6 +168,18 @@ impl Config {
     /// tell that a denylisted game is in front, and games must never be sampled.
     pub fn idle_enabled(&self) -> bool {
         self.collectors.idle && self.collectors.foreground
+    }
+
+    /// Titles and screen text need the foreground collector for the same reason: games must never be read.
+    /// `None` when there is nothing to read.
+    pub fn content_settings(&self) -> Option<crate::content::Settings> {
+        let c = &self.collectors;
+        (c.foreground && (c.title || c.ocr)).then(|| crate::content::Settings {
+            title: c.title,
+            screen: c.ocr,
+            interval_ms: i64::from(self.content.interval_secs) * 1000,
+            skip_apps: self.content.skip_apps.clone(),
+        })
     }
 }
 
@@ -151,15 +199,21 @@ foreground = true   # which app is in front (executable name only)
 idle = true         # idle intervals, and the per-minute input tally; needs foreground = true (games are spotted by it)
 session = true      # lock, unlock, logon, logoff, remote sessions
 power = true        # suspend, resume, display on/off, AC/battery
-# Not built yet; setting either to true stops the agent with an error.
-title = false       # window titles
-ocr = false         # text read from the active window
+# What was in front, not only which program (Windows). Both need foreground = true and are off until you turn them on.
+title = false       # the title of the window in front
+ocr = false         # the text on the window in front, read on this computer; pictures are never saved
 
 [retention]
 # "permanent" keeps everything. A number of days deletes older closed rows once a day.
 events = "permanent"
 metrics = "permanent"
 input_buckets = "permanent"
+content = "permanent"     # window titles and screen text
+
+[content]
+interval_secs = 30   # seconds between looks at an unchanged window (twice this while idle)
+# Programs whose title and screen are never read.
+skip_apps = ["1password.exe", "bitwarden.exe", "credentialuibroker.exe", "dashlane.exe", "enpass.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe", "protonpass.exe"]
 
 [derive]
 # Numbers `report` uses for "your day at the PC". They apply to the next report.
@@ -218,6 +272,9 @@ pub const KEYS: &[(&str, Kind)] = &[
     ("retention.events", Kind::Retention),
     ("retention.metrics", Kind::Retention),
     ("retention.input_buckets", Kind::Retention),
+    ("retention.content", Kind::Retention),
+    ("content.interval_secs", Kind::UInt),
+    ("content.skip_apps", Kind::List),
     ("derive.session_gap_minutes", Kind::UInt),
     ("derive.min_block_minutes", Kind::UInt),
     ("derive.detour_minutes", Kind::UInt),
@@ -246,6 +303,8 @@ fn read_at_start(key: &str) -> bool {
 }
 
 const MAX_MINUTES: u32 = 1440;
+const MIN_CONTENT_INTERVAL: u32 = 5;
+const MAX_CONTENT_INTERVAL: u32 = 3600;
 /// One day; also keeps `secs * 1000` far from overflowing.
 const MAX_IDLE_THRESHOLD_SECS: u64 = 86_400;
 
@@ -269,16 +328,22 @@ impl Config {
         let mut cfg: Config = toml::from_str(text).map_err(|e| format!("config.toml: {e}"))?;
         cfg.validate()?;
         // Stored as the bare lower-case name the OS layer resolves, so the entry matches whatever way it was typed.
-        for g in &mut cfg.extra_games {
+        for g in cfg.extra_games.iter_mut().chain(cfg.content.skip_apps.iter_mut()) {
             *g = crate::categories::normalise_exe(g)?;
         }
         Ok(cfg)
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.collectors.title || self.collectors.ocr {
-            return Err("collectors.title and collectors.ocr are not built yet in this version; set them to false".into());
+        if !(MIN_CONTENT_INTERVAL..=MAX_CONTENT_INTERVAL).contains(&self.content.interval_secs) {
+            return Err(format!(
+                "content.interval_secs must be between {MIN_CONTENT_INTERVAL} and {MAX_CONTENT_INTERVAL}"
+            ));
         }
+        for a in &self.content.skip_apps {
+            crate::categories::normalise_exe(a).map_err(|e| format!("content.skip_apps: {e}"))?;
+        }
+        self.retention.content.days().map_err(|e| format!("retention.content: {e}"))?;
         if let Some(n) = self.idle_threshold_secs
             && !(1..=MAX_IDLE_THRESHOLD_SECS).contains(&n)
         {
@@ -360,6 +425,18 @@ impl Config {
             retention_text(&self.retention.input_buckets),
             retention_text(&r.input_buckets),
         );
+        add(
+            "retention.content",
+            retention_text(&self.retention.content),
+            retention_text(&r.content),
+        );
+        let content = ContentCfg::default();
+        add(
+            "content.interval_secs",
+            self.content.interval_secs.to_string(),
+            content.interval_secs.to_string(),
+        );
+        add("content.skip_apps", list(&self.content.skip_apps), list(&content.skip_apps));
         add(
             "derive.session_gap_minutes",
             self.derive.session_gap_minutes.to_string(),

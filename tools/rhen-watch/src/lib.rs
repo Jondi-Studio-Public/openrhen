@@ -7,6 +7,7 @@ pub mod app_ops;
 pub mod categories;
 pub mod cli;
 pub mod config;
+pub mod content;
 pub mod derive;
 pub mod engine;
 pub mod handover;
@@ -16,15 +17,19 @@ pub mod log;
 pub mod model;
 pub mod paths;
 pub mod platform;
+pub mod redact;
 pub mod report;
 pub mod restart;
 pub mod retention;
 pub mod runner;
+pub mod screen_report;
 pub mod store;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_cli;
+#[cfg(test)]
+mod tests_content;
 #[cfg(test)]
 mod tests_derive;
 #[cfg(test)]

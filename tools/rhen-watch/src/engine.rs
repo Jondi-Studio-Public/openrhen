@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::activity::Meter;
 use crate::categories::{Catalogue, is_shell_window};
+use crate::content::Target;
 use crate::model::{Ms, Op, SRC_AGENT, SRC_FOREGROUND, SRC_IDLE, SRC_POWER, SRC_SESSION, attrs};
 
 /// A foreground window as the OS layer resolved it.
@@ -24,6 +25,8 @@ pub struct Fg {
     pub exe: Option<String>,
     /// The category the app declares for itself (macOS `LSApplicationCategoryType`), if any.
     pub declared: Option<String>,
+    /// The OS window handle, for the title and screen collectors; 0 when there is none.
+    pub window: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +105,7 @@ struct OpenFg {
     id: String,
     exe: Option<String>,
     suppressed: bool,
+    window: usize,
 }
 
 pub struct Engine {
@@ -170,6 +174,29 @@ impl Engine {
     /// True while a denylisted game is in front: the runner must skip every optional probe.
     pub fn suppressed(&self) -> bool {
         self.fg.as_ref().is_some_and(|f| f.suppressed)
+    }
+
+    /// The window whose title and screen may be read now. `None` while paused, locked, asleep, with the display
+    /// off, while a denylisted game is in front, and when the program in front is unknown.
+    pub fn content_target(&self) -> Option<Target> {
+        if self.paused.is_some() || !self.holds.is_empty() || self.display_off.is_some() {
+            return None;
+        }
+        let fg = self.fg.as_ref().filter(|f| !f.suppressed && f.window != 0)?;
+        Some(Target {
+            event_id: fg.id.clone(),
+            exe: fg.exe.clone()?,
+            window: fg.window,
+        })
+    }
+
+    /// False while nothing about the screen may be recorded, even an answer that was asked for earlier.
+    pub fn content_allowed(&self) -> bool {
+        self.paused.is_none() && self.holds.is_empty() && self.display_off.is_none() && !self.suppressed()
+    }
+
+    pub fn idle_open(&self) -> bool {
+        self.idle.is_some()
     }
 
     pub fn step(&mut self, now: Ms, signal: Signal) -> Step {
@@ -343,9 +370,11 @@ impl Engine {
             return;
         }
         let suppressed = fg.exe.as_deref().is_some_and(|e| self.catalogue.is_game(e));
-        if let Some(open) = &self.fg {
-            // The same app again, or the same unreadable window again, changes nothing.
+        if let Some(open) = &mut self.fg {
+            // The same app again, or the same unreadable window again, changes no interval; only which of its
+            // windows is in front is noted.
             if open.exe == fg.exe && open.suppressed == suppressed {
+                open.window = fg.window;
                 return;
             }
         }
@@ -397,6 +426,7 @@ impl Engine {
             id,
             exe: fg.exe,
             suppressed,
+            window: fg.window,
         });
     }
 

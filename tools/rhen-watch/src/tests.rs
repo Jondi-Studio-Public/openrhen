@@ -36,6 +36,7 @@ fn fg(exe: &str) -> Signal {
         class: "Chrome_WidgetWin_1".into(),
         exe: Some(exe.into()),
         declared: None,
+        window: 0,
     })
 }
 
@@ -80,6 +81,7 @@ fn shell_windows_do_not_end_the_app_interval() {
             class: "Shell_TrayWnd".into(),
             exe: Some("explorer.exe".into()),
             declared: None,
+            window: 0,
         }),
     );
     assert!(s.ops.is_empty());
@@ -122,6 +124,7 @@ fn unreadable_exe_is_unknown_not_idle() {
                 class: "X".into(),
                 exe: None,
                 declared: None,
+                window: 0,
             }),
         )
         .ops;
@@ -168,6 +171,7 @@ fn lock_closes_foreground_and_unlock_asks_for_a_fresh_look() {
                 class: "LockApp".into(),
                 exe: Some("lockapp.exe".into()),
                 declared: None,
+                window: 0,
             })
         )
         .ops
@@ -338,7 +342,7 @@ fn defaults_are_permanent_and_title_ocr_off() {
 
 #[test]
 fn config_rejects_what_would_mislead() {
-    assert!(Config::parse("[collectors]\nocr = true\n").is_err());
+    assert!(Config::parse("[content]\ninterval_secs = 1\n").is_err());
     assert!(Config::parse("[retention]\nevents = 0\n").is_err());
     assert!(Config::parse("[retention]\nevents = \"forever\"\n").is_err());
     assert!(Config::parse("typo_key = 1\n").is_err());
@@ -382,7 +386,7 @@ fn purge_deletes_old_rows_only_when_asked() {
     )
     .unwrap();
     let permanent = Config::parse("").unwrap();
-    assert_eq!(crate::retention::purge(&s, &permanent, 101 * day).unwrap(), (0, 0, 0));
+    assert_eq!(crate::retention::purge(&s, &permanent, 101 * day).unwrap(), (0, 0, 0, 0));
     let thirty = Config::parse("[retention]\nevents = 30\n").unwrap();
     assert_eq!(crate::retention::purge(&s, &thirty, 101 * day).unwrap().0, 1);
     assert_eq!(s.count_events().unwrap(), 1);
@@ -411,6 +415,7 @@ impl Sys for Fake {
             class: "Chrome_WidgetWin_1".into(),
             exe: Some(["code.exe", "chrome.exe"][hwnd % 2].into()),
             declared: None,
+            window: 0,
         }
     }
     fn current_foreground(&self) -> Option<Fg> {
@@ -418,6 +423,7 @@ impl Sys for Fake {
             class: "Chrome_WidgetWin_1".into(),
             exe: Some(self.front.get().into()),
             declared: None,
+            window: 0,
         })
     }
     fn proc_stats(&self) -> (i64, i64) {
@@ -607,6 +613,7 @@ fn core_window_is_an_app_unless_a_shell_host_owns_it() {
             class: "Windows.UI.Core.CoreWindow".into(),
             exe: Some(exe.into()),
             declared: None,
+            window: 0,
         })
     };
     let mut e = engine();
@@ -958,11 +965,11 @@ fn the_start_row_carries_the_settings_the_run_used() {
     assert_eq!(a["idle_threshold_secs"], 300);
     assert_eq!(
         a["collectors"],
-        json!({"foreground": true, "idle": true, "session": true, "power": false})
+        json!({"foreground": true, "idle": true, "session": true, "power": false, "title": false, "ocr": false})
     );
     assert_eq!(
         a["retention"],
-        json!({"events": 30, "metrics": "permanent", "input_buckets": "permanent"})
+        json!({"events": 30, "metrics": "permanent", "input_buckets": "permanent", "content": "permanent"})
     );
     assert_eq!(a["extra_games_count"], 1);
     assert!(a.get("extra_games").is_none(), "game names are never recorded: {a}");

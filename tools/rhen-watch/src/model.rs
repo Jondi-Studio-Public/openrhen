@@ -43,6 +43,19 @@ pub enum Op {
         observed_ms: i64,
         input_ms: i64,
     },
+    /// A window title or screen text read while a foreground interval was in front. Not an event: it goes to the
+    /// `content` table, which has its own retention.
+    Content {
+        id: String,
+        /// The foreground interval this belongs to (its row is written when it ends).
+        event_id: String,
+        ts: Ms,
+        kind: &'static str,
+        exe: String,
+        text: String,
+        /// How long the screen took to read.
+        took_ms: Option<i64>,
+    },
     /// A value for the `meta` table, written in the same transaction as the ops around it.
     Meta {
         key: String,
@@ -53,7 +66,7 @@ pub enum Op {
 impl Op {
     /// True for the ops that become (or close) rows in `events`.
     pub fn is_event_op(&self) -> bool {
-        !matches!(self, Op::Bucket { .. } | Op::Meta { .. })
+        !matches!(self, Op::Bucket { .. } | Op::Content { .. } | Op::Meta { .. })
     }
 }
 

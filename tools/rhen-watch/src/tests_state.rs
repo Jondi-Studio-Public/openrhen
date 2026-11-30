@@ -31,6 +31,7 @@ fn fg(exe: &str) -> Signal {
         class: "Chrome_WidgetWin_1".into(),
         exe: Some(exe.into()),
         declared: None,
+        window: 0,
     })
 }
 
@@ -163,6 +164,7 @@ fn the_lock_screen_host_is_a_shell_window() {
             class: "Windows.UI.Core.CoreWindow".into(),
             exe: Some("lockapp.exe".into()),
             declared: None,
+            window: 0,
         }),
     );
     assert!(s.ops.is_empty(), "no app interval for the lock screen");
@@ -226,6 +228,7 @@ impl Sys for StateSys {
             class: "Chrome_WidgetWin_1".into(),
             exe: Some("code.exe".into()),
             declared: None,
+            window: 0,
         })
     }
     fn proc_stats(&self) -> (i64, i64) {

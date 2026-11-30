@@ -316,8 +316,8 @@ fn config_set_rejects_bad_input_naming_the_key_and_the_range() {
         ("retention.events", "0", "retention.events"),
         ("retention.events", "forever", "retention.events"),
         ("collectors.idle", "maybe", "true or false"),
-        ("collectors.title", "true", "not built yet"),
-        ("collectors.ocr", "true", "not built yet"),
+        ("content.interval_secs", "4", "between 5 and 3600"),
+        ("retention.content", "0", "retention.content"),
         ("no.such_key", "1", "unknown key"),
         ("derive.typo", "1", "unknown key"),
     ] {
@@ -327,8 +327,8 @@ fn config_set_rejects_bad_input_naming_the_key_and_the_range() {
         assert!(e.contains(key), "the line names the key: {e}");
         assert!(!e.contains('\n'), "one line: {e}");
     }
-    // the still-unbuilt collectors can be set to false
-    assert!(config::set_key(config::TEMPLATE, "collectors.title", "false").is_ok());
+    assert!(config::set_key(config::TEMPLATE, "collectors.title", "true").is_ok());
+    assert!(config::set_key(config::TEMPLATE, "collectors.ocr", "true").is_ok());
 }
 
 #[test]

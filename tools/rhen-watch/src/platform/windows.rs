@@ -36,8 +36,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID};
 
 use crate::app_model::{self, AGENT_WINDOW_CLASS, APP_WINDOW_CLASS};
+use crate::content::{ShotDone, ShotRequest};
 use crate::engine::{Fg, PowerEvt, SessionEvt};
 use crate::model::Ms;
+use crate::platform::windows_screen as screen;
 use crate::runner::{Control, Raw, Sys};
 use crate::tray::{
     ID_FOLDER, ID_QUIT, ID_SETTINGS, ID_STATUS, ID_TOGGLE, TRAY_MSG_OFFSET, TRAY_REFRESH_MSG_OFFSET, TrayAction, TrayIcon, action_for,
@@ -202,7 +204,24 @@ impl Sys for WinSys {
             class,
             exe,
             declared: None,
+            window: hwnd as usize,
         }
+    }
+
+    fn in_front(&self, window: usize) -> bool {
+        screen::in_front(window)
+    }
+
+    fn window_title(&self, window: usize) -> Option<String> {
+        screen::title(window)
+    }
+
+    fn start_shot(&self, request: ShotRequest) -> bool {
+        screen::start(request)
+    }
+
+    fn take_shot(&self) -> Option<ShotDone> {
+        screen::take()
     }
 
     fn current_foreground(&self) -> Option<Fg> {

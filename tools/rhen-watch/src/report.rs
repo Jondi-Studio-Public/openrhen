@@ -101,6 +101,8 @@ pub fn build(store: &Store, input: &ReportInput) -> Result<String, String> {
         .collect();
     let buckets = store.buckets_between(lo, hi).map_err(|e| e.to_string())?;
     let metrics = store.metrics_between(input.from, input.to).map_err(|e| e.to_string())?;
+    let content = store.content_between(input.from, input.to).map_err(|e| e.to_string())?;
+    let on_screen = crate::screen_report::section(&day, &content, input.from, input.to, input.open_until);
     Ok(render(
         &Rows {
             day_events: &day,
@@ -112,7 +114,7 @@ pub fn build(store: &Store, input: &ReportInput) -> Result<String, String> {
             db_bytes: store.db_bytes(),
         },
         input,
-    ))
+    ) + &on_screen)
 }
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

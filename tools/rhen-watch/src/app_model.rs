@@ -355,11 +355,18 @@ fn thousands(n: i64) -> String {
 }
 
 /// The question to ask before a shorter retention is saved, or `None` when nothing recorded is that old (or the
-/// choice is Forever). `events_older` and `buckets_older` are how many stored events and per-minute input tallies are
-/// older than the cutoff (both are deleted); `oldest_days` is the age of the oldest event.
-pub fn retention_confirm(keep: Keep, events_older: i64, buckets_older: i64, oldest_days: Option<i64>) -> Option<String> {
+/// choice is Forever). `events_older`, `buckets_older` and `content_older` are how many stored events, per-minute
+/// input tallies, and titles and screen texts are older than the cutoff (all are deleted); `oldest_days` is the age
+/// of the oldest event.
+pub fn retention_confirm(
+    keep: Keep,
+    events_older: i64,
+    buckets_older: i64,
+    content_older: i64,
+    oldest_days: Option<i64>,
+) -> Option<String> {
     let Keep::Days(days) = keep else { return None };
-    if events_older <= 0 && buckets_older <= 0 {
+    if events_older <= 0 && buckets_older <= 0 && content_older <= 0 {
         return None;
     }
     let events = if events_older == 1 {
@@ -372,11 +379,16 @@ pub fn retention_confirm(keep: Keep, events_older: i64, buckets_older: i64, olde
     } else {
         String::new()
     };
+    let content = if content_older > 0 {
+        format!(" and {} window titles and screen texts", thousands(content_older))
+    } else {
+        String::new()
+    };
     let oldest = oldest_days
         .map(|d| format!(" (the oldest event is {d} days old)"))
         .unwrap_or_default();
     Some(format!(
-        "Keeping {} will permanently delete {events}{tallies} older than that{oldest}, at the next daily clean-up (and when \
+        "Keeping {} will permanently delete {events}{tallies}{content} older than that{oldest}, at the next daily clean-up (and when \
          recording starts). This cannot be undone. Save this setting?",
         keep_label(Keep::Days(days))
     ))
@@ -386,6 +398,10 @@ pub fn retention_confirm(keep: Keep, events_older: i64, buckets_older: i64, olde
 pub struct SettingsPlan {
     pub keep: Keep,
     pub idle_secs: u64,
+    /// The "window titles" box; `None` leaves the file as it is.
+    pub title: Option<bool>,
+    /// The "text on screen" box; `None` leaves the file as it is.
+    pub ocr: Option<bool>,
 }
 
 /// Read the Settings tab's boxes. Range checks on the idle threshold are `Config::validate`'s, so the numbers have
@@ -396,18 +412,33 @@ pub fn plan_settings(keep_text: &str, idle_text: &str) -> Result<SettingsPlan, S
         .trim()
         .parse::<u64>()
         .map_err(|_| "Idle after: type a whole number of seconds (for example 120)".to_string())?;
-    Ok(SettingsPlan { keep, idle_secs })
+    Ok(SettingsPlan {
+        keep,
+        idle_secs,
+        title: None,
+        ocr: None,
+    })
 }
 
-/// The `config set` writes for a plan: retention for events and for the per-minute input tally (the metrics
-/// retention is left as the file has it), and the idle threshold.
+/// The `config set` writes for a plan: retention for events, the per-minute input tally and what was read from the
+/// screen (the metrics retention is left as the file has it), the idle threshold, and the two reading boxes.
 pub fn settings_writes(p: &SettingsPlan) -> Vec<(&'static str, String)> {
-    vec![
+    let mut writes = vec![
         ("retention.events", keep_config_value(p.keep)),
         ("retention.input_buckets", keep_config_value(p.keep)),
+        ("retention.content", keep_config_value(p.keep)),
         ("idle_threshold_secs", p.idle_secs.to_string()),
-    ]
+    ];
+    writes.extend(p.title.map(|on| ("collectors.title", on.to_string())));
+    writes.extend(p.ocr.map(|on| ("collectors.ocr", on.to_string())));
+    writes
 }
+
+/// The labels of the two reading boxes on the Settings tab, and the line under them.
+pub const TITLE_LABEL: &str = "Record window titles";
+pub const OCR_LABEL: &str = "Record the text on screen";
+pub const READING_NOTE: &str = "Only the window in front, read on this PC. Pictures are never saved. Nothing is read while a \
+                                listed game is in front. Passwords and keys are removed where recognised.";
 
 // ---- the Apps tab ----
 
@@ -642,26 +673,32 @@ mod tests {
 
     #[test]
     fn a_shorter_retention_says_what_it_will_delete() {
-        let q = retention_confirm(Keep::Days(30), 12_345, 0, Some(95)).unwrap();
+        let q = retention_confirm(Keep::Days(30), 12_345, 0, 0, Some(95)).unwrap();
         assert!(q.contains("30 days"), "{q}");
         assert!(q.contains("12,345 recorded events"), "{q}");
         assert!(q.contains("the oldest event is 95 days old"), "{q}");
         assert!(q.contains("cannot be undone"), "{q}");
         assert!(
-            retention_confirm(Keep::Days(1), 1, 0, None)
+            retention_confirm(Keep::Days(1), 1, 0, 0, None)
                 .unwrap()
                 .contains("Keeping 1 day will permanently delete 1 recorded event ")
         );
         assert_eq!(
-            retention_confirm(Keep::Days(30), 0, 0, Some(10)),
+            retention_confirm(Keep::Days(30), 0, 0, 0, Some(10)),
             None,
             "nothing is that old: nothing to confirm"
         );
-        assert_eq!(retention_confirm(Keep::Forever, 99, 5, Some(400)), None, "Forever deletes nothing");
-        let q = retention_confirm(Keep::Days(30), 2, 1_500, Some(40)).unwrap();
+        assert_eq!(
+            retention_confirm(Keep::Forever, 99, 5, 5, Some(400)),
+            None,
+            "Forever deletes nothing"
+        );
+        let q = retention_confirm(Keep::Days(30), 0, 0, 1_200, None).unwrap();
+        assert!(q.contains("1,200 window titles and screen texts"), "{q}");
+        let q = retention_confirm(Keep::Days(30), 2, 1_500, 0, Some(40)).unwrap();
         assert!(q.contains("2 recorded events and 1,500 per-minute input tallies"), "{q}");
         assert!(
-            retention_confirm(Keep::Days(30), 0, 7, None).is_some(),
+            retention_confirm(Keep::Days(30), 0, 7, 0, None).is_some(),
             "tallies alone are worth a question"
         );
         assert_eq!(thousands(999), "999");
@@ -676,7 +713,9 @@ mod tests {
             plan,
             SettingsPlan {
                 keep: Keep::Days(90),
-                idle_secs: 300
+                idle_secs: 300,
+                title: None,
+                ocr: None,
             }
         );
         assert_eq!(
@@ -684,9 +723,21 @@ mod tests {
             vec![
                 ("retention.events", "90".to_string()),
                 ("retention.input_buckets", "90".to_string()),
+                ("retention.content", "90".to_string()),
                 ("idle_threshold_secs", "300".to_string()),
             ]
         );
+        let ticked = SettingsPlan {
+            title: Some(true),
+            ocr: Some(false),
+            ..plan.clone()
+        };
+        let writes = settings_writes(&ticked);
+        assert!(writes.contains(&("collectors.title", "true".to_string())), "{writes:?}");
+        assert!(writes.contains(&("collectors.ocr", "false".to_string())), "{writes:?}");
+        for (key, _) in &writes {
+            assert!(crate::config::KEYS.iter().any(|(k, _)| k == key), "{key}");
+        }
         assert!(
             plan_settings("Forever", "two minutes")
                 .unwrap_err()
