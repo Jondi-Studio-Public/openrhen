@@ -682,6 +682,21 @@ fn the_active_window_goes_first_and_the_others_are_looked_at_less_often() {
 }
 
 #[test]
+fn the_desktop_and_the_taskbar_say_nothing_about_a_monitor() {
+    for class in ["Progman", "WorkerW", "Shell_SecondaryTrayWnd"] {
+        assert!(crate::categories::is_empty_screen(class, Some("explorer.exe")), "{class}");
+    }
+    assert!(
+        !crate::categories::is_empty_screen("CabinetWClass", Some("explorer.exe")),
+        "a folder window"
+    );
+    assert!(
+        !crate::categories::is_shell_window("Progman", Some("explorer.exe")),
+        "the desktop in front is recorded as before"
+    );
+}
+
+#[test]
 fn a_listed_game_on_another_monitor_is_never_touched() {
     let sys = three_monitors();
     sys.0.borrow_mut().screens[2] = ("DISPLAY3", GAME);

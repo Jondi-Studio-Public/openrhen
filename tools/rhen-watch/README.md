@@ -89,7 +89,7 @@ rhen-watch config set collectors.ocr true     # the text on those windows
 rhen-watch stop; rhen-watch install           # or Restart recording in the settings window, where both are checkboxes
 ```
 
-- **Which windows**: the window in front, which marks its monitor as the active one, and the window on top of each other monitor, saved as not active. Rows name the monitor as Windows does (`DISPLAY1`).
+- **Which windows**: the window in front, which marks its monitor as the active one, and the window on top of each other monitor, saved as not active. Rows name the monitor by its place counted from the left and by the name Windows gives it, as in `monitor 1 (DISPLAY2)`.
 - **Titles** are written when they change (spinners are stripped, and a title that keeps changing is written at most every 3 s).
 - **Screen text** is read one window at a time, with the text recognition built into Windows: 2 s after a window or title change, then every `content.interval_secs` (30) for the window in front and a quarter as often for the other monitors, half as often again while idle. An unchanged picture is not read again, and text that is nearly the same as the last is not written again. The picture is held in memory and dropped; no image is ever written to disk.
 - **Never read**: a listed game on any monitor; anything at all while a listed game or a program that cannot be named is in front, while paused, locked, asleep or with the display off; programs in `content.skip_apps` (common password managers and the Windows sign-in prompt by default); InPrivate and Private Browsing windows. These last two leave a `withheld` row. A full screen Direct3D program, a window that is not responding and a picture that is all one colour leave an `unreadable` row.

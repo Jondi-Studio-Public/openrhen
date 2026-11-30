@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID};
 
 use crate::app_model::{self, AGENT_WINDOW_CLASS, APP_WINDOW_CLASS};
-use crate::categories::is_shell_window;
+use crate::categories::is_empty_screen;
 use crate::content::{ShotDone, ShotRequest};
 use crate::engine::{Fg, PowerEvt, SessionEvt};
 use crate::model::Ms;
@@ -259,7 +259,7 @@ impl Sys for WinSys {
             let class = Self::class_of(hwnd);
             let exe = Self::known_exe(hwnd);
             // The desktop and taskbar are on every monitor and say nothing about it.
-            if !is_shell_window(&class, exe.as_deref()) {
+            if !is_empty_screen(&class, exe.as_deref()) {
                 screens.push(Screen { monitor, window, exe });
             }
         }

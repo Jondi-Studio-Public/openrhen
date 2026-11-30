@@ -3,6 +3,7 @@
 //! here writes to disk, sends input, restores a window or moves focus. The caller only names a window the engine
 //! allows: never a denylisted game.
 
+use std::ops::Range;
 use std::ptr::null_mut;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock};
@@ -15,8 +16,9 @@ use windows::core::Interface;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow, SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+    MonitorFromWindow, SelectObject,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
@@ -50,21 +52,32 @@ fn showing(hwnd: HWND) -> bool {
     }
 }
 
-/// The OS name of the monitor a window is on (`DISPLAY2`), which stays put when monitors are moved around; empty
-/// for a window on no monitor.
+/// Every monitor, left to right and then top to bottom.
+fn monitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, rect: *mut RECT, list: LPARAM) -> BOOL {
+        let (list, rect) = unsafe { (&mut *(list as *mut Vec<(i32, i32, HMONITOR)>), &*rect) };
+        list.push((rect.left, rect.top, monitor));
+        1
+    }
+    let mut list: Vec<(i32, i32, HMONITOR)> = Vec::new();
+    unsafe { EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(each), (&raw mut list) as LPARAM) };
+    list.sort_by_key(|m| (m.0, m.1));
+    list.into_iter().map(|m| m.2).collect()
+}
+
+/// The monitor a window is on, as `monitor 1 (DISPLAY2)`: its place counted from the left, and the name Windows
+/// gives it, which stays put when monitors are rearranged. Empty for a window on no monitor.
 pub fn monitor_of(window: usize) -> String {
     let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    unsafe {
-        let monitor = MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONULL);
-        if monitor.is_null() || GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0 {
-            return String::new();
-        }
+    let monitor = unsafe { MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONULL) };
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 {
+        return String::new();
     }
     let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
-    String::from_utf16_lossy(&info.szDevice[..len])
-        .trim_start_matches(['\\', '.'])
-        .to_string()
+    let device = String::from_utf16_lossy(&info.szDevice[..len]);
+    let place = monitors().iter().position(|&m| m == monitor).map_or(0, |i| i + 1);
+    format!("monitor {place} ({})", device.trim_start_matches(['\\', '.']))
 }
 
 /// Windows that could be the one on top of a monitor, front to back, with the monitor's name. Tool windows,
@@ -291,11 +304,26 @@ fn capture(hwnd: HWND) -> Result<Option<Picture>, String> {
     }
 }
 
-/// Copy the picture into a bitmap the recogniser takes, shrinking one larger than its largest side by keeping
-/// every nth pixel.
-fn bitmap_of(picture: &Picture, max: i32) -> windows::core::Result<SoftwareBitmap> {
-    let step = ((picture.width.max(picture.height) + max - 1) / max).max(1) as usize;
-    let (width, height) = (picture.width as usize / step, picture.height as usize / step);
+/// A recogniser handed a whole 4K picture can return nothing at all, though it reads the same text from half of
+/// it. So a tall picture is read in bands no higher than this.
+const BAND_ROWS: usize = 1080;
+/// How far each band reaches into its neighbours, so a line on the boundary is whole in one of them.
+const BAND_OVERLAP: usize = 64;
+
+/// For each band of a picture `height` rows high: the rows to read, and the rows whose lines it keeps.
+fn bands(height: usize) -> Vec<(Range<usize>, Range<usize>)> {
+    let count = height.div_ceil(BAND_ROWS);
+    (0..count)
+        .map(|i| {
+            let own = i * height / count..(i + 1) * height / count;
+            (own.start.saturating_sub(BAND_OVERLAP)..(own.end + BAND_OVERLAP).min(height), own)
+        })
+        .collect()
+}
+
+/// Copy `rows` of the picture into a bitmap the recogniser takes, keeping every `step`th pixel.
+fn bitmap_of(picture: &Picture, rows: &Range<usize>, step: usize) -> windows::core::Result<SoftwareBitmap> {
+    let (width, height) = (picture.width as usize / step, rows.len() / step);
     let bitmap = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, width as i32, height as i32)?;
     {
         let locked = bitmap.LockBuffer(BitmapBufferAccessMode::Write)?;
@@ -303,11 +331,11 @@ fn bitmap_of(picture: &Picture, max: i32) -> windows::core::Result<SoftwareBitma
         let reference = locked.CreateReference()?;
         let (mut data, mut size) = (null_mut::<u8>(), 0u32);
         unsafe { reference.cast::<IMemoryBufferByteAccess>()?.GetBuffer(&mut data, &mut size)? };
-        // The pointer is good until the reference and the lock are dropped at the end of this block.
+        // The pointer is good until the reference and the lock are closed at the end of this block.
         let target = unsafe { std::slice::from_raw_parts_mut(data, size as usize) };
         let source = picture.bgra();
         for y in 0..height {
-            let from = y * step * picture.width as usize * 4;
+            let from = (rows.start + y * step) * picture.width as usize * 4;
             let to = plane.StartIndex as usize + y * plane.Stride as usize;
             let row = &mut target[to..to + width * 4];
             for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -333,18 +361,32 @@ fn recognise(picture: Picture, engine: &mut Option<OcrEngine>) -> Result<String,
     let Some(engine) = engine.as_ref() else {
         return Err("no text recognition".into());
     };
-    let max = OcrEngine::MaxImageDimension().map_err(say)?;
-    let bitmap = bitmap_of(&picture, i32::try_from(max).unwrap_or(i32::MAX).max(1)).map_err(say)?;
-    // The drawing is as large again as the bitmap: give it back before the recogniser takes its own memory.
-    drop(picture);
-    let result = engine.RecognizeAsync(&bitmap).map_err(say)?.join().map_err(say)?;
+    let max = (OcrEngine::MaxImageDimension().map_err(say)? as usize).max(BAND_ROWS + 2 * BAND_OVERLAP);
+    // A picture wider than the recogniser takes is shrunk by keeping every nth pixel.
+    let step = (picture.width as usize).div_ceil(max).max(1);
+    let bands = bands(picture.height as usize);
+    let mut picture = Some(picture);
     let mut text = String::new();
-    for line in result.Lines().map_err(say)? {
-        text.push_str(&line.Text().map_err(say)?.to_string());
-        text.push('\n');
+    for (i, (rows, own)) in bands.iter().enumerate() {
+        let Some(source) = picture.as_ref() else { break };
+        let bitmap = bitmap_of(source, rows, step).map_err(say)?;
+        // The drawing is large: give it back as soon as the last band is copied.
+        if i + 1 == bands.len() {
+            picture = None;
+        }
+        let result = engine.RecognizeAsync(&bitmap).map_err(say)?.join().map_err(say)?;
+        for line in result.Lines().map_err(say)? {
+            let first = line.Words().map_err(say)?.GetAt(0).map_err(say)?.BoundingRect().map_err(say)?;
+            let middle = rows.start + (first.Y + first.Height / 2.0).max(0.0) as usize * step;
+            // A line in the overlap belongs to the band its middle is in.
+            if own.contains(&middle) {
+                text.push_str(&line.Text().map_err(say)?.to_string());
+                text.push('\n');
+            }
+        }
+        // Free the pixels now rather than when the object is collected.
+        bitmap.Close().map_err(say)?;
     }
-    // Free the pixels now rather than when the object is collected.
-    bitmap.Close().map_err(say)?;
     Ok(text)
 }
 
@@ -377,7 +419,7 @@ mod tests {
     }
 
     /// A window holding `body`, off every screen and never activated, until told to stop.
-    fn own_window(body: &str, width: i32, height: i32, made: &SyncSender<usize>, stop: &AtomicBool) {
+    fn own_window(body: &str, (width, height): (i32, i32), font_px: i32, made: &SyncSender<usize>, stop: &AtomicBool) {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         unsafe {
             let hwnd = CreateWindowExW(
@@ -395,7 +437,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!hwnd.is_null());
-            let font = CreateFontW(-28, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(-font_px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             UpdateWindow(hwnd);
@@ -416,31 +458,48 @@ mod tests {
     /// made-up text. Needs a Windows with a text recognition language, so it runs by hand:
     /// `cargo test --release reads_its_own_window -- --ignored --nocapture`
     #[test]
+    fn bands_cover_a_picture_once_and_overlap() {
+        for height in [50, 1080, 1081, 2160, 2184, 16_384] {
+            let all = bands(height);
+            assert_eq!((all[0].1.start, all[all.len() - 1].1.end), (0, height));
+            assert!(all.windows(2).all(|p| p[0].1.end == p[1].1.start), "{height}");
+            for (rows, own) in &all {
+                assert!(own.len() <= BAND_ROWS && rows.start <= own.start && rows.end >= own.end && rows.end <= height);
+            }
+        }
+        assert_eq!(bands(2160), [(0..1144, 0..1080), (1016..2160, 1080..2160)]);
+    }
+
+    #[test]
     #[ignore = "needs Windows text recognition; run by hand"]
     fn reads_its_own_window() {
         const WORDS: [&str; 8] = [
             "orchard", "lantern", "bicycle", "harbour", "pancake", "umbrella", "mountain", "teaspoon",
         ];
         const READS: u32 = 20;
-        let body: String = (0..30)
-            .map(|i| {
-                format!(
-                    "Line {i}: the {} sits beside the {} near the {}.\n",
-                    WORDS[i % 8],
-                    WORDS[(i + 3) % 8],
-                    WORDS[(i + 5) % 8]
-                )
-            })
-            .collect();
+        let body = |lines: usize| -> String {
+            (0..lines)
+                .map(|i| {
+                    format!(
+                        "Line {i}: the {} sits beside the {} near the {}.\n",
+                        WORDS[i % 8],
+                        WORDS[(i + 3) % 8],
+                        WORDS[(i + 5) % 8]
+                    )
+                })
+                .collect()
+        };
         let mut results = Vec::new();
-        // A modest window, then one covering a 4K screen.
-        for (width, height) in [(1600, 1200), (3840, 2160)] {
+        // A modest window, then one covering a 4K screen with large and with small text. The text of the larger
+        // ones runs across a boundary between two bands.
+        for (width, height, font_px, lines) in [(1600, 1200, 28, 30), (3840, 2160, 28, 50), (3840, 2160, 16, 70)] {
+            let (body, expected) = (body(lines), lines * 3);
             // The window lives on its own thread with its own message loop, as another program's would.
             let stop = Arc::new(AtomicBool::new(false));
             let (made, window) = sync_channel(1);
             let owner = {
                 let (stop, body) = (stop.clone(), body.clone());
-                std::thread::spawn(move || own_window(&body, width, height, &made, &stop))
+                std::thread::spawn(move || own_window(&body, (width, height), font_px, &made, &stop))
             };
             let hwnd = window.recv().expect("a window") as HWND;
             // Let the window finish painting before the first picture of it.
@@ -462,7 +521,7 @@ mod tests {
                 read_ms += started.elapsed().as_millis();
                 let lower = read.to_lowercase();
                 let words: usize = WORDS.iter().map(|w| lower.matches(w).count()).sum();
-                whole += u32::from(words >= 80);
+                whole += u32::from(words * 10 >= expected * 9);
                 if words >= found {
                     (text, found) = (read, words);
                 }
@@ -472,7 +531,7 @@ mod tests {
             owner.join().expect("the window thread");
             let cpu = (cpu_end - cpu_start) / u64::from(READS);
             println!(
-                "best read found {found} of 90 made-up words; {whole} of {READS} reads were whole ({} characters)",
+                "best read found {found} of {expected} made-up words; {whole} of {READS} reads were whole ({} characters)",
                 text.len()
             );
             println!(
@@ -487,10 +546,14 @@ mod tests {
                 peak / 1_048_576
             );
             println!("one look every 30 s costs {:.3} % of one core", cpu as f64 / 300.0);
-            results.push((width, found, text));
+            results.push((width, font_px, found, expected, text));
         }
-        for (width, found, text) in results {
-            assert!(found >= 80, "{width} wide, {found}: {text}");
+        for (width, font_px, found, expected, text) in results {
+            // Nearly every word, and none twice over.
+            assert!(
+                found * 10 >= expected * 9 && found <= expected,
+                "{width} wide at {font_px} px, {found} of {expected}: {text}"
+            );
         }
     }
 }
