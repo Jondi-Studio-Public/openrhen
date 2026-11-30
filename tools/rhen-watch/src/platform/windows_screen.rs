@@ -1,4 +1,4 @@
-//! Reading the window in front: its title, and (on its own thread) the text on it. The window is asked to draw
+//! Reading a window: its title, and (on its own thread) the text on it. The window is asked to draw
 //! itself into memory (`PrintWindow`) and the text recogniser built into Windows reads that picture. Nothing
 //! here writes to disk, sends input, restores a window or moves focus. The caller only names a window the engine
 //! allows: never a denylisted game.
@@ -13,16 +13,19 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-    SelectObject,
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow, SelectObject,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowTextW, IsHungAppWindow, IsIconic, IsWindowVisible,
+    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, IsHungAppWindow, IsIconic,
+    IsWindowVisible, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
+use windows_sys::core::BOOL;
 
 use crate::content::{Shot, ShotDone, ShotRequest};
 
@@ -31,6 +34,72 @@ const PW_RENDERFULLCONTENT: u32 = 2;
 /// Bigger than any real window; a guard against a nonsense rectangle.
 const MAX_SIDE: i32 = 16_384;
 const MIN_SIDE: i32 = 50;
+/// Smaller than this, a window on top of a monitor is a pop-up, not what the monitor is showing.
+const MIN_WATCHED_WIDTH: i32 = 200;
+const MIN_WATCHED_HEIGHT: i32 = 150;
+
+/// On screen as far as the window manager knows: not minimised, hidden, or cloaked (another virtual desktop, a
+/// suspended store app).
+fn showing(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let size = std::mem::size_of::<u32>() as u32;
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size) != 0 || cloaked == 0
+    }
+}
+
+/// The OS name of the monitor a window is on (`DISPLAY2`), which stays put when monitors are moved around; empty
+/// for a window on no monitor.
+pub fn monitor_of(window: usize) -> String {
+    let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe {
+        let monitor = MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONULL);
+        if monitor.is_null() || GetMonitorInfoW(monitor, (&raw mut info).cast()) == 0 {
+            return String::new();
+        }
+    }
+    let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+    String::from_utf16_lossy(&info.szDevice[..len])
+        .trim_start_matches(['\\', '.'])
+        .to_string()
+}
+
+/// Windows that could be the one on top of a monitor, front to back, with the monitor's name. Tool windows,
+/// click-through and never-activated overlays and small pop-ups are left out. Only the window manager is asked:
+/// no window is sent anything.
+pub fn candidates() -> Vec<(String, usize)> {
+    unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(list as *mut Vec<(String, usize)>) };
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if !showing(hwnd) || style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE) != 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+            || rect.right - rect.left < MIN_WATCHED_WIDTH
+            || rect.bottom - rect.top < MIN_WATCHED_HEIGHT
+        {
+            return 1;
+        }
+        let monitor = monitor_of(hwnd as usize);
+        if !monitor.is_empty() {
+            list.push((monitor, hwnd as usize));
+        }
+        1
+    }
+    let mut list: Vec<(String, usize)> = Vec::new();
+    unsafe { EnumWindows(Some(each), (&raw mut list) as LPARAM) };
+    list
+}
 
 pub fn in_front(window: usize) -> bool {
     window != 0 && unsafe { GetForegroundWindow() } == window as HWND
@@ -108,7 +177,8 @@ fn unreadable(reason: impl Into<String>) -> Shot {
 
 fn shoot(req: &ShotRequest, engine: &mut Option<OcrEngine>) -> Shot {
     let hwnd = req.window as HWND;
-    if !in_front(req.window) || unsafe { IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 } {
+    let there = || showing(hwnd) && (!req.front || in_front(req.window));
+    if !there() {
         return Shot::Gone;
     }
     if unsafe { IsHungAppWindow(hwnd) } != 0 {
@@ -124,7 +194,7 @@ fn shoot(req: &ShotRequest, engine: &mut Option<OcrEngine>) -> Shot {
         Ok(None) => return Shot::Gone,
         Err(e) => return unreadable(e),
     };
-    if !in_front(req.window) {
+    if !there() {
         return Shot::Gone;
     }
     // One colour all over: protected video, or a window that did not draw.
@@ -250,7 +320,7 @@ mod tests {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
-        WM_SETFONT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WM_SETFONT, WS_POPUP,
     };
 
     /// (processor milliseconds, working set bytes, peak working set bytes) of this process.

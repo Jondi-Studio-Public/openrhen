@@ -52,6 +52,10 @@ pub enum Op {
         ts: Ms,
         kind: &'static str,
         exe: String,
+        /// The OS name of the monitor the window was on; empty when it was not known.
+        monitor: String,
+        /// False for a window on a monitor that was not the active one.
+        active: bool,
         text: String,
         /// How long the screen took to read.
         took_ms: Option<i64>,

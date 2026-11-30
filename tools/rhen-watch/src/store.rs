@@ -96,6 +96,8 @@ pub struct ContentRow {
     pub ts: Ms,
     pub kind: String,
     pub exe: String,
+    pub monitor: String,
+    pub active: bool,
     pub text: String,
     pub took_ms: Option<i64>,
 }
@@ -209,6 +211,8 @@ impl Store {
                ts       INTEGER NOT NULL,
                kind     TEXT NOT NULL,
                exe      TEXT NOT NULL,
+               monitor  TEXT NOT NULL,
+               active   INTEGER NOT NULL,
                text     TEXT NOT NULL,
                took_ms  INTEGER,
                tz_offset_min INTEGER
@@ -346,13 +350,16 @@ impl Store {
                     ts,
                     kind,
                     exe,
+                    monitor,
+                    active,
                     text,
                     took_ms,
                 } => {
+                    let offset = offset_for(&tz, *ts, now);
                     tx.execute(
-                        "INSERT OR IGNORE INTO content (id, event_id, ts, kind, exe, text, took_ms, tz_offset_min)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                        params![id, event_id, ts, kind, exe, text, took_ms, offset_for(&tz, *ts, now)],
+                        "INSERT OR IGNORE INTO content (id, event_id, ts, kind, exe, monitor, active, text, took_ms, tz_offset_min)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        params![id, event_id, ts, kind, exe, monitor, active, text, took_ms, offset],
                     )?;
                 }
                 Op::Meta { key, value } => {
@@ -598,17 +605,20 @@ impl Store {
         if !self.has_content() {
             return Ok(Vec::new());
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT event_id, ts, kind, exe, text, took_ms FROM content WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, rowid")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, ts, kind, exe, monitor, active, text, took_ms FROM content
+                 WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, rowid",
+        )?;
         let rows = stmt.query_map(params![from, to], |r| {
             Ok(ContentRow {
                 event_id: r.get(0)?,
                 ts: r.get(1)?,
                 kind: r.get(2)?,
                 exe: r.get(3)?,
-                text: r.get(4)?,
-                took_ms: r.get(5)?,
+                monitor: r.get(4)?,
+                active: r.get(5)?,
+                text: r.get(6)?,
+                took_ms: r.get(7)?,
             })
         })?;
         rows.collect()

@@ -187,12 +187,20 @@ impl Engine {
             event_id: fg.id.clone(),
             exe: fg.exe.clone()?,
             window: fg.window,
+            // Only the OS layer knows where the window is.
+            monitor: String::new(),
         })
     }
 
     /// False while nothing about the screen may be recorded, even an answer that was asked for earlier.
     pub fn content_allowed(&self) -> bool {
         self.paused.is_none() && self.holds.is_empty() && self.display_off.is_none() && !self.suppressed()
+    }
+
+    /// Whether a window that is not in front (on another monitor) may be read now: the same rules, and never one
+    /// of a listed game.
+    pub fn may_read(&self, exe: &str) -> bool {
+        self.content_allowed() && !self.catalogue.is_game(exe)
     }
 
     pub fn idle_open(&self) -> bool {

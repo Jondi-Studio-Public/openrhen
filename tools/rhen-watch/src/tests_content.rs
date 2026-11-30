@@ -16,7 +16,7 @@ use crate::content::{
 use crate::engine::{Engine, Fg, PowerEvt, SessionEvt};
 use crate::model::{Ms, Op};
 use crate::redact::redact;
-use crate::runner::{Control, Raw, Runner, Sys};
+use crate::runner::{Control, Raw, Runner, Screen, Sys};
 use crate::screen_report::{TimelineOptions, timeline};
 use crate::store::{ContentRow, Store};
 use crate::tz::TzOffset;
@@ -102,6 +102,7 @@ fn target(event: &str, exe: &str, window: usize) -> Target {
         event_id: event.into(),
         exe: exe.into(),
         window,
+        monitor: "DISPLAY2".into(),
     }
 }
 
@@ -248,6 +249,8 @@ struct World {
     read: Vec<usize>,
     asked: VecDeque<ShotRequest>,
     answers: VecDeque<ShotDone>,
+    /// The window on top of each monitor.
+    screens: Vec<(&'static str, usize)>,
 }
 
 #[derive(Clone)]
@@ -303,6 +306,25 @@ impl Sys for Fake {
     }
     fn take_shot(&self) -> Option<ShotDone> {
         self.0.borrow_mut().answers.pop_front()
+    }
+    fn monitor_of(&self, window: usize) -> String {
+        let w = self.0.borrow();
+        w.screens
+            .iter()
+            .find(|s| s.1 == window)
+            .map(|s| s.0.to_string())
+            .unwrap_or_default()
+    }
+    fn screens(&self) -> Vec<Screen> {
+        let w = self.0.borrow();
+        w.screens
+            .iter()
+            .map(|&(monitor, window)| Screen {
+                monitor: monitor.into(),
+                window,
+                exe: w.exes.get(&window).map(|e| e.to_string()),
+            })
+            .collect()
     }
 }
 
@@ -528,7 +550,10 @@ fn the_report_section_lists_titles_by_time_in_front() {
     let editor = out.find("code.exe  plan.md - Editor").expect(&out);
     let browser = out.find("msedge.exe  Docs - Browser").expect(&out);
     assert!(editor < browser, "{out}");
-    assert!(out.contains("Screen text kept 1 times, unreadable 0, withheld 1"), "{out}");
+    assert!(
+        out.contains("Screen text kept 1 times (0 on other monitors), unreadable 0, withheld 1"),
+        "{out}"
+    );
     assert_eq!(crate::screen_report::section(&events, &[], T0, now, now), "");
 }
 
@@ -579,4 +604,206 @@ fn content_settings_need_the_foreground_collector_and_normalise_skipped_apps() {
         crate::config::ContentCfg::default(),
         "the template shows the defaults"
     );
+}
+
+// ---- the other monitors ----
+
+const CHAT: usize = 4;
+
+/// The editor in front on the middle monitor, a browser to the left and a chat program to the right.
+fn three_monitors() -> Fake {
+    let sys = world();
+    {
+        let mut w = sys.0.borrow_mut();
+        w.exes.insert(CHAT, "chat.exe");
+        w.titles.insert(CHAT, "#general - Chat".into());
+        w.screens = vec![("DISPLAY1", BROWSER), ("DISPLAY2", EDITOR), ("DISPLAY3", CHAT)];
+    }
+    sys
+}
+
+/// Run for `seconds`, answering each look with words naming its window; returns (second, window, front).
+fn watch(sys: &Fake, r: &mut Runner<Fake>, seconds: u32) -> Vec<(u32, usize, bool)> {
+    let mut looks = Vec::new();
+    for second in 1..=seconds {
+        run(sys, r, 1);
+        let mut w = sys.0.borrow_mut();
+        while let Some(q) = w.asked.pop_front() {
+            looks.push((second, q.window, q.front));
+            w.answers
+                .push_back(text(q.seq, &format!("words of window {}", q.window), q.window as u64));
+        }
+    }
+    looks
+}
+
+fn rows_of(r: &Runner<Fake>) -> Vec<(String, String, bool, String)> {
+    stored(r).into_iter().map(|c| (c.kind, c.monitor, c.active, c.text)).collect()
+}
+
+fn row(kind: &str, monitor: &str, active: bool, text: &str) -> (String, String, bool, String) {
+    (kind.into(), monitor.into(), active, text.into())
+}
+
+#[test]
+fn every_monitor_is_recorded_and_says_whether_it_was_the_active_one() {
+    let sys = three_monitors();
+    let mut r = runner(&sys, BOTH);
+    let looks = watch(&sys, &mut r, 10);
+    let order: Vec<_> = looks.iter().map(|l| (l.1, l.2)).collect();
+    assert_eq!(order, [(EDITOR, true), (BROWSER, false), (CHAT, false)], "{looks:?}");
+    let rows = rows_of(&r);
+    for want in [
+        row(KIND_TITLE, "DISPLAY2", true, "plan.md - Editor"),
+        row(KIND_TITLE, "DISPLAY1", false, "Docs - Browser"),
+        row(KIND_TITLE, "DISPLAY3", false, "#general - Chat"),
+        row(KIND_SCREEN, "DISPLAY2", true, "words of window 1"),
+        row(KIND_SCREEN, "DISPLAY1", false, "words of window 3"),
+        row(KIND_SCREEN, "DISPLAY3", false, "words of window 4"),
+    ] {
+        assert!(rows.contains(&want), "{want:?} in {rows:?}");
+    }
+    assert_eq!(rows.len(), 6, "{rows:?}");
+}
+
+#[test]
+fn the_active_window_goes_first_and_the_others_are_looked_at_less_often() {
+    let sys = three_monitors();
+    let mut r = runner(&sys, BOTH);
+    let looks = watch(&sys, &mut r, 250);
+    assert_eq!(looks[0].1, EDITOR, "{looks:?}");
+    let seconds = |window: usize| looks.iter().filter(|l| l.1 == window).map(|l| l.0).collect::<Vec<_>>();
+    assert_eq!(seconds(EDITOR).len(), 9, "every 30 s: {looks:?}");
+    for window in [BROWSER, CHAT] {
+        let at = seconds(window);
+        assert_eq!(at.len(), 3, "every 120 s: {looks:?}");
+        assert!(at.windows(2).all(|p| p[1] - p[0] >= 120), "{looks:?}");
+    }
+}
+
+#[test]
+fn a_listed_game_on_another_monitor_is_never_touched() {
+    let sys = three_monitors();
+    sys.0.borrow_mut().screens[2] = ("DISPLAY3", GAME);
+    let mut r = runner(&sys, BOTH);
+    watch(&sys, &mut r, 300);
+    assert!(!sys.0.borrow().read.contains(&GAME), "{:?}", sys.0.borrow().read);
+    assert!(stored(&r).iter().all(|c| c.exe != "game.exe" && c.monitor != "DISPLAY3"));
+}
+
+#[test]
+fn a_program_that_cannot_be_named_is_not_read_on_another_monitor() {
+    let sys = three_monitors();
+    sys.0.borrow_mut().exes.remove(&CHAT);
+    let mut r = runner(&sys, BOTH);
+    watch(&sys, &mut r, 300);
+    assert!(!sys.0.borrow().read.contains(&CHAT));
+}
+
+#[test]
+fn nothing_on_any_monitor_is_read_during_a_game_pause_lock_or_display_off() {
+    for stop in [
+        None,
+        Some(Raw::Control(Control::Pause)),
+        Some(Raw::Session(SessionEvt::Lock)),
+        Some(Raw::Power(PowerEvt::DisplayOff)),
+        Some(Raw::Power(PowerEvt::Suspend)),
+    ] {
+        let sys = three_monitors();
+        let mut r = runner(&sys, BOTH);
+        run(&sys, &mut r, 3);
+        answer(&sys, "asked for before");
+        match &stop {
+            Some(raw) => r.handle(raw.clone()).unwrap(),
+            None => {
+                sys.0.borrow_mut().screens[1] = ("DISPLAY2", GAME);
+                switch(&sys, &mut r, GAME);
+            }
+        }
+        let before = stored(&r).len();
+        sys.0.borrow_mut().read.clear();
+        run(&sys, &mut r, 300);
+        assert!(sys.0.borrow().read.is_empty(), "{stop:?}: {:?}", sys.0.borrow().read);
+        assert_eq!(stored(&r).len(), before, "{stop:?}");
+    }
+}
+
+#[test]
+fn private_windows_and_skipped_apps_on_other_monitors_are_withheld() {
+    let sys = three_monitors();
+    {
+        let mut w = sys.0.borrow_mut();
+        w.titles.insert(BROWSER, "Secret - InPrivate - Browser".into());
+        w.exes.insert(CHAT, "keepass.exe");
+    }
+    let mut r = runner(&sys, BOTH);
+    let looks = watch(&sys, &mut r, 300);
+    assert!(looks.iter().all(|l| l.1 == EDITOR), "{looks:?}");
+    let rows = rows_of(&r);
+    assert!(rows.contains(&row(KIND_WITHHELD, "DISPLAY1", false, "private window")), "{rows:?}");
+    assert!(rows.contains(&row(KIND_WITHHELD, "DISPLAY3", false, "skipped app")), "{rows:?}");
+    assert!(
+        rows.iter().all(|r| !r.3.contains("Secret") && !r.3.contains("#general")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn moving_between_monitors_moves_which_one_is_active_without_reading_unchanged_text_twice() {
+    let sys = three_monitors();
+    let mut r = runner(&sys, BOTH);
+    watch(&sys, &mut r, 10);
+    switch(&sys, &mut r, BROWSER);
+    watch(&sys, &mut r, 200);
+    let rows = rows_of(&r);
+    assert!(rows.contains(&row(KIND_TITLE, "DISPLAY1", true, "Docs - Browser")), "{rows:?}");
+    assert!(rows.contains(&row(KIND_TITLE, "DISPLAY2", false, "plan.md - Editor")), "{rows:?}");
+    let editor_text = rows.iter().filter(|r| r.0 == KIND_SCREEN && r.3 == "words of window 1").count();
+    assert_eq!(editor_text, 1, "{rows:?}");
+    // The chat program stayed where it was; the new interval says so again, its text only once.
+    assert_eq!(
+        rows.iter().filter(|r| r.0 == KIND_TITLE && r.1 == "DISPLAY3").count(),
+        2,
+        "{rows:?}"
+    );
+    assert_eq!(rows.iter().filter(|r| r.3 == "words of window 4").count(), 1, "{rows:?}");
+}
+
+#[test]
+fn an_answer_for_a_window_that_has_left_its_monitor_is_dropped() {
+    let mut c = Collector::new(settings());
+    let front = target("e1", "code.exe", 7);
+    let side = Target {
+        monitor: "DISPLAY1".into(),
+        ..target("e1", "msedge.exe", 8)
+    };
+    c.observe(0, Some(&front), None);
+    c.observe_others(0, &[(side, None)]);
+    let q = c.shot_wanted(2_000, false, false).unwrap();
+    assert_eq!((q.window, q.front), (8, false));
+    c.observe(3_000, Some(&front), None);
+    c.observe_others(3_000, &[]);
+    assert!(c.shot_done(text(q.seq, "gone", 1), true).is_empty());
+}
+
+#[test]
+fn the_timeline_keeps_other_monitors_apart_from_the_active_window() {
+    let sys = three_monitors();
+    let mut r = runner(&sys, BOTH);
+    watch(&sys, &mut r, 60);
+    r.stop().unwrap();
+    let now = sys.0.borrow().now;
+    let options = TimelineOptions { text: true, all: true };
+    let out = timeline(r.store(), &TzOffset::fixed(0), T0, now, now, options).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].contains("[active on DISPLAY2] code.exe  plan.md - Editor"), "{out}");
+    assert_eq!(lines[1], "        | words of window 1", "{out}");
+    assert_eq!(lines[2], "          not active: [DISPLAY1] msedge.exe  Docs - Browser", "{out}");
+    assert_eq!(lines[3], "        | words of window 3", "{out}");
+    assert_eq!(lines[4], "          not active: [DISPLAY3] chat.exe  #general - Chat", "{out}");
+    assert_eq!(lines.len(), 6, "{out}");
+    let events = r.store().events_between(0, i64::MAX).unwrap();
+    let section = crate::screen_report::section(&events, &stored(&r), T0, now, now);
+    assert!(!section.contains("Browser") && !section.contains("Chat"), "{section}");
+    assert!(section.contains("Screen text kept 3 times (2 on other monitors)"), "{section}");
 }

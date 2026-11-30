@@ -6,6 +6,8 @@
 //! * Text is redacted before it becomes a row (see `redact`). Images are never kept.
 //! * A private browser window or a skipped app (password managers by default) gets a `withheld` row instead.
 //! * A window that cannot be read gets an `unreadable` row, which is not the same as an empty one.
+//! * The window on top of each other monitor is read too, less often, and every row says which monitor it was
+//!   seen on and whether that was the active one.
 
 use std::collections::HashSet;
 
@@ -24,6 +26,8 @@ const MIN_SHOT_GAP_MS: Ms = 5_000;
 const MIN_TITLE_GAP_MS: Ms = 3_000;
 /// A look that has not answered in this long is given up on.
 const SHOT_TIMEOUT_MS: Ms = 60_000;
+/// A monitor that is not the active one is looked at this many times less often.
+const OTHER_INTERVAL_FACTOR: Ms = 4;
 /// Screen text that shares at least this percentage of its lines with the last row kept adds nothing new.
 const SAME_TEXT_PERCENT: usize = 90;
 const MAX_TITLE_CHARS: usize = 500;
@@ -37,12 +41,16 @@ pub struct Target {
     pub exe: String,
     /// The OS window handle.
     pub window: usize,
+    /// The OS name of the monitor the window is on; empty when it is not known.
+    pub monitor: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShotRequest {
     pub seq: u64,
     pub window: usize,
+    /// The window should be the one in front; false for a window on another monitor.
+    pub front: bool,
     /// The picture last seen in this window: an identical one is not read again.
     pub last_hash: Option<u64>,
 }
@@ -57,7 +65,7 @@ pub enum Shot {
     Unreadable {
         reason: String,
     },
-    /// The window was no longer in front (or was minimised); nothing was read.
+    /// The window was no longer where it was asked for (not in front, minimised, hidden); nothing was read.
     Gone,
 }
 
@@ -93,6 +101,11 @@ struct Current {
 }
 
 impl Current {
+    /// The same window as `target`, whichever interval it was seen in.
+    fn is(&self, target: &Target) -> bool {
+        self.target.window == target.window && self.target.exe == target.exe && self.target.monitor == target.monitor
+    }
+
     fn new(target: Target, now: Ms) -> Self {
         Self {
             target,
@@ -118,12 +131,18 @@ impl Current {
 struct InFlight {
     seq: u64,
     target: Target,
+    /// Asked for as the active window.
+    front: bool,
     at: Ms,
 }
 
 pub struct Collector {
     settings: Settings,
     current: Option<Current>,
+    /// The window on top of each monitor that is not the active one.
+    others: Vec<Current>,
+    /// What `current` held before the last change, so a window that only lost focus is not read all over again.
+    left: Option<Current>,
     in_flight: Option<InFlight>,
     seq: u64,
     rows: u64,
@@ -162,13 +181,15 @@ impl Collector {
         Self {
             settings,
             current: None,
+            others: Vec::new(),
+            left: None,
             in_flight: None,
             seq: 0,
             rows: 0,
         }
     }
 
-    fn row(&mut self, ts: Ms, kind: &'static str, target: &Target, text: String, took_ms: Option<i64>) -> Op {
+    fn row(&mut self, ts: Ms, kind: &'static str, target: &Target, active: bool, text: String, took_ms: Option<i64>) -> Op {
         self.rows += 1;
         Op::Content {
             id: format!("{}-{kind}-{ts:x}-{}", target.event_id, self.rows),
@@ -176,6 +197,8 @@ impl Collector {
             ts,
             kind,
             exe: target.exe.clone(),
+            monitor: target.monitor.clone(),
+            active,
             text,
             took_ms,
         }
@@ -185,11 +208,12 @@ impl Collector {
     /// read (`None`: nothing), `title` is that window's title if it is in front now.
     pub fn observe(&mut self, now: Ms, target: Option<&Target>, title: Option<&str>) -> Vec<Op> {
         let Some(target) = target else {
-            self.current = None;
+            (self.current, self.left) = (None, None);
+            self.others.clear();
             return Vec::new();
         };
-        match &mut self.current {
-            Some(c) if c.target.event_id == target.event_id => {
+        let mut c = match self.current.take() {
+            Some(mut c) if c.target.event_id == target.event_id => {
                 if c.target.window != target.window {
                     // Another window of the same program: its picture and privacy are its own.
                     c.target.window = target.window;
@@ -198,12 +222,64 @@ impl Collector {
                     c.unreadable = false;
                     c.look_soon(now);
                 }
+                // An unknown monitor (the window is not in front this moment) changes nothing.
+                if !target.monitor.is_empty() && c.target.monitor != target.monitor {
+                    c.target.monitor.clone_from(&target.monitor);
+                    c.title = None;
+                    c.withheld = false;
+                }
+                c
             }
-            _ => self.current = Some(Current::new(target.clone(), now)),
+            old => {
+                self.left = old;
+                Current::new(target.clone(), now)
+            }
+        };
+        let ops = self.note(now, &mut c, title, true);
+        self.current = Some(c);
+        ops
+    }
+
+    /// The windows on top of the other monitors, each with its title; the engine has allowed every one. Call
+    /// after `observe`. A window that is no longer listed is forgotten.
+    pub fn observe_others(&mut self, now: Ms, seen: &[(Target, Option<String>)]) -> Vec<Op> {
+        let mut before = std::mem::take(&mut self.others);
+        let mut left = self.left.take();
+        if self.current.is_none() {
+            return Vec::new();
         }
-        let skipped = self.settings.skip_apps.iter().any(|a| a == &target.exe);
+        let mut ops = Vec::new();
+        for (target, title) in seen {
+            let mut c = match before.iter().position(|c| c.is(target)) {
+                Some(i) => {
+                    let mut c = before.swap_remove(i);
+                    // Each foreground interval says for itself what the other monitors showed.
+                    if c.target.event_id != target.event_id {
+                        c.target.event_id.clone_from(&target.event_id);
+                        c.title = None;
+                        c.withheld = false;
+                    }
+                    c
+                }
+                None => {
+                    let mut c = Current::new(target.clone(), now);
+                    if let Some(old) = left.take_if(|old| old.is(target)) {
+                        (c.hash, c.lines, c.last_shot) = (old.hash, old.lines, old.last_shot);
+                        c.shot_due = old.shot_due;
+                    }
+                    c
+                }
+            };
+            ops.extend(self.note(now, &mut c, title.as_deref(), false));
+            self.others.push(c);
+        }
+        ops
+    }
+
+    /// A window's title and whether it may be read, as seen now.
+    fn note(&mut self, now: Ms, c: &mut Current, title: Option<&str>, active: bool) -> Vec<Op> {
+        let skipped = self.settings.skip_apps.iter().any(|a| a == &c.target.exe);
         let private = title.is_some_and(is_private_window);
-        let Some(c) = self.current.as_mut() else { return Vec::new() };
         if skipped || private {
             if c.withheld {
                 return Vec::new();
@@ -214,7 +290,7 @@ impl Collector {
             c.hash = None;
             c.lines.clear();
             let reason = if skipped { "skipped app" } else { "private window" };
-            return vec![self.row(now, KIND_WITHHELD, target, reason.to_string(), None)];
+            return vec![self.row(now, KIND_WITHHELD, &c.target, active, reason.to_string(), None)];
         }
         let Some(title) = title else { return Vec::new() };
         // A normal title again (a browser that reuses the window): reading may resume.
@@ -234,12 +310,13 @@ impl Collector {
         if !self.settings.title {
             return Vec::new();
         }
-        vec![self.row(now, KIND_TITLE, target, clean, None)]
+        vec![self.row(now, KIND_TITLE, &c.target, active, clean, None)]
     }
 
-    /// The next look at the screen, when one is due. `in_front` says the target window is really in front now.
+    /// The next look at a screen, when one is due: the active window first, then the other monitor that has
+    /// waited longest. `in_front` says the active window is really in front now.
     pub fn shot_wanted(&mut self, now: Ms, in_front: bool, idle: bool) -> Option<ShotRequest> {
-        if !self.settings.screen || !in_front {
+        if !self.settings.screen {
             return None;
         }
         if let Some(f) = &self.in_flight {
@@ -249,30 +326,51 @@ impl Collector {
             self.in_flight = None;
         }
         let interval = self.settings.interval_ms * if idle { 2 } else { 1 };
-        let c = self.current.as_mut()?;
-        // A clock stepped back must not silence the screen until it catches up.
-        if c.withheld || (now < c.shot_due && c.shot_due - now <= interval) {
-            return None;
-        }
+        // A clock stepped back must not silence a screen until it catches up.
+        let due = |c: &Current, interval: Ms| !c.withheld && (now >= c.shot_due || c.shot_due - now > interval);
+        let (c, front, interval) = match self.current.as_mut().filter(|c| in_front && due(c, interval)) {
+            Some(c) => (c, true, interval),
+            None => {
+                let interval = interval * OTHER_INTERVAL_FACTOR;
+                let c = self
+                    .others
+                    .iter_mut()
+                    .filter(|c| due(c, interval))
+                    .min_by_key(|c| c.last_shot.unwrap_or(Ms::MIN))?;
+                (c, false, interval)
+            }
+        };
         c.shot_due = now + interval;
         c.last_shot = Some(now);
         self.seq += 1;
         self.in_flight = Some(InFlight {
             seq: self.seq,
             target: c.target.clone(),
+            front,
             at: now,
         });
         Some(ShotRequest {
             seq: self.seq,
             window: c.target.window,
+            front,
             last_hash: c.hash,
         })
     }
 
+    /// The watched window a request was made for, if it is still watched in the same role.
+    fn asked_for(&mut self, f: &InFlight) -> Option<&mut Current> {
+        if f.front {
+            self.current.as_mut().filter(|c| c.target == f.target)
+        } else {
+            self.others.iter_mut().find(|c| c.is(&f.target))
+        }
+    }
+
     /// The OS layer could not take the request (still busy with an earlier one).
     pub fn shot_refused(&mut self, now: Ms) {
-        self.in_flight = None;
-        if let Some(c) = self.current.as_mut() {
+        if let Some(f) = self.in_flight.take()
+            && let Some(c) = self.asked_for(&f)
+        {
             c.shot_due = now + MIN_SHOT_GAP_MS;
         }
     }
@@ -286,9 +384,13 @@ impl Collector {
         if !allowed {
             return Vec::new();
         }
-        let current = self.current.as_mut().filter(|c| c.target == f.target);
+        let current = self.asked_for(&f);
         // A window that turned private while it was being read.
         if current.as_ref().is_some_and(|c| c.withheld) {
+            return Vec::new();
+        }
+        // On another monitor only what is still there is kept: nothing says what became of the rest.
+        if !f.front && current.is_none() {
             return Vec::new();
         }
         match done.shot {
@@ -306,7 +408,7 @@ impl Collector {
                     }
                     c.unreadable = true;
                 }
-                vec![self.row(f.at, KIND_UNREADABLE, &f.target, reason, Some(done.took_ms))]
+                vec![self.row(f.at, KIND_UNREADABLE, &f.target, f.front, reason, Some(done.took_ms))]
             }
             Shot::Text { text, hash } => {
                 let text: String = crate::redact::redact(&text)
@@ -324,9 +426,10 @@ impl Collector {
                     c.unreadable = false;
                 }
                 if lines.is_empty() {
-                    return vec![self.row(f.at, KIND_UNREADABLE, &f.target, "no text found".to_string(), Some(done.took_ms))];
+                    let reason = "no text found".to_string();
+                    return vec![self.row(f.at, KIND_UNREADABLE, &f.target, f.front, reason, Some(done.took_ms))];
                 }
-                vec![self.row(f.at, KIND_SCREEN, &f.target, text, Some(done.took_ms))]
+                vec![self.row(f.at, KIND_SCREEN, &f.target, f.front, text, Some(done.took_ms))]
             }
         }
     }

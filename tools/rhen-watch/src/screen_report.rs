@@ -30,6 +30,63 @@ pub struct Stretch {
     pub texts: Vec<String>,
     /// Why nothing was read, when it was not.
     pub note: Option<String>,
+    /// The monitor it was on; empty when it was not known.
+    pub monitor: String,
+    /// What was seen on the other monitors during it.
+    pub others: Vec<Other>,
+}
+
+/// A window seen on a monitor that was not the active one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Other {
+    pub monitor: String,
+    pub exe: String,
+    pub title: Option<String>,
+    /// The screen texts read during the stretch, oldest first.
+    pub texts: Vec<String>,
+    pub note: Option<String>,
+}
+
+impl Stretch {
+    fn new(start: Ms, end: Ms, exe: String) -> Self {
+        Self {
+            start,
+            end,
+            exe,
+            title: None,
+            idle: 0,
+            texts: Vec::new(),
+            note: None,
+            monitor: String::new(),
+            others: Vec::new(),
+        }
+    }
+
+    /// Add a row from another monitor: one entry for each program on each monitor, the latest title winning.
+    fn saw(&mut self, c: &ContentRow) {
+        let found = self.others.iter().position(|o| o.monitor == c.monitor && o.exe == c.exe);
+        let i = found.unwrap_or_else(|| {
+            self.others.push(Other {
+                monitor: c.monitor.clone(),
+                exe: c.exe.clone(),
+                title: None,
+                texts: Vec::new(),
+                note: None,
+            });
+            self.others.len() - 1
+        });
+        let other = &mut self.others[i];
+        match c.kind.as_str() {
+            KIND_TITLE => (other.title, other.note) = (Some(c.text.clone()), None),
+            KIND_SCREEN => other.texts.push(c.text.clone()),
+            KIND_WITHHELD => {
+                (other.title, other.note) = (None, Some(c.text.clone()));
+                other.texts.clear();
+            }
+            KIND_UNREADABLE => other.note = Some(c.text.clone()),
+            _ => {}
+        }
+    }
 }
 
 /// The program of a foreground row, in the words the timeline uses.
@@ -68,18 +125,12 @@ pub fn stretches(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, 
             continue;
         }
         let exe = program(e);
-        let mut cur = Stretch {
-            start,
-            end,
-            exe: exe.clone(),
-            title: None,
-            idle: 0,
-            texts: Vec::new(),
-            note: None,
-        };
+        let mut cur = Stretch::new(start, end, exe.clone());
+        let first = out.len();
         // Whether the stretch being built is one nothing may be read in.
         let mut withheld = false;
-        for c in by_event.get(e.id.as_str()).into_iter().flatten() {
+        let rows = by_event.get(e.id.as_str()).map(Vec::as_slice).unwrap_or_default();
+        for c in rows.iter().filter(|c| c.active) {
             let at = c.ts.clamp(start, end);
             let kind = c.kind.as_str();
             // A new title, a window that may not be read, and the first thing read after one each begin a stretch.
@@ -90,15 +141,8 @@ pub fn stretches(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, 
             };
             if begins {
                 if at > cur.start {
-                    let next = Stretch {
-                        start: at,
-                        end,
-                        exe: exe.clone(),
-                        title: None,
-                        idle: 0,
-                        texts: Vec::new(),
-                        note: None,
-                    };
+                    let mut next = Stretch::new(at, end, exe.clone());
+                    next.monitor.clone_from(&cur.monitor);
                     cur.end = at;
                     out.push(std::mem::replace(&mut cur, next));
                 } else {
@@ -106,6 +150,9 @@ pub fn stretches(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, 
                     cur.texts.clear();
                 }
                 withheld = false;
+            }
+            if !c.monitor.is_empty() {
+                cur.monitor.clone_from(&c.monitor);
             }
             match kind {
                 KIND_TITLE => cur.title = Some(c.text.clone()),
@@ -119,6 +166,13 @@ pub fn stretches(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, 
             }
         }
         out.push(cur);
+        // The other monitors split nothing: each row joins the stretch it was read in.
+        for c in rows.iter().filter(|c| !c.active) {
+            let at = c.ts.clamp(start, end);
+            if let Some(s) = out[first..].iter_mut().rev().find(|s| s.start <= at) {
+                s.saw(c);
+            }
+        }
     }
     for s in &mut out {
         s.idle = idle.iter().map(|&(a, b)| (b.min(s.end) - a.max(s.start)).max(0)).sum();
@@ -132,6 +186,7 @@ pub fn section(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, op
         return String::new();
     }
     let mut totals: HashMap<(String, String), (Ms, Ms)> = HashMap::new();
+    // Only the active window counts as time in front.
     for s in stretches(events, content, from, to, open_until) {
         if let Some(title) = s.title {
             let t = totals.entry((s.exe, title)).or_default();
@@ -154,6 +209,7 @@ pub fn section(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, op
         let _ = writeln!(out, "  {:>8}{idle}  {exe}  {title}", fmt_duration(*total));
     }
     let count = |kind: &str| content.iter().filter(|c| c.kind == kind).count();
+    let elsewhere = content.iter().filter(|c| c.kind == KIND_SCREEN && !c.active).count();
     let reads: Vec<i64> = content.iter().filter_map(|c| c.took_ms).collect();
     let average = if reads.is_empty() {
         String::new()
@@ -165,7 +221,7 @@ pub fn section(events: &[EventRow], content: &[ContentRow], from: Ms, to: Ms, op
     };
     let _ = writeln!(
         out,
-        "Screen text kept {} times, unreadable {}, withheld {}{average}.",
+        "Screen text kept {} times ({elsewhere} on other monitors), unreadable {}, withheld {}{average}.",
         count(KIND_SCREEN),
         count(KIND_UNREADABLE),
         count(KIND_WITHHELD)
@@ -179,6 +235,27 @@ pub struct TimelineOptions {
     pub text: bool,
     /// Keep stretches of under five seconds.
     pub all: bool,
+}
+
+/// `[active on DISPLAY2] ` and the like; nothing when the monitor is not known.
+fn on(monitor: &str, role: &str) -> String {
+    if monitor.is_empty() {
+        String::new()
+    } else {
+        format!("[{role}{monitor}] ")
+    }
+}
+
+/// The latest look says most about what a stretch ended on; earlier ones are in the database.
+fn show_text(out: &mut String, text: Option<&String>) {
+    for line in text
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter(|l| !l.trim().is_empty())
+        .take(TEXT_LINES)
+    {
+        let _ = writeln!(out, "        | {line}");
+    }
 }
 
 /// "What was I doing": one line per stretch in `[from, to)`.
@@ -200,18 +277,22 @@ pub fn timeline(store: &Store, tz: &TzOffset, from: Ms, to: Ms, open_until: Ms, 
         let note = s.note.as_deref().map(|n| format!("  [{n}]")).unwrap_or_default();
         let _ = writeln!(
             out,
-            "{}-{} {:>7}  {}  {title}{idle}{note}",
+            "{}-{} {:>7}  {}{}  {title}{idle}{note}",
             clock(s.start),
             clock(s.end),
             fmt_duration(s.end - s.start),
+            on(&s.monitor, "active on "),
             s.exe
         );
         if options.text {
-            // The latest look says most about what the stretch ended on; earlier ones are in the database.
-            if let Some(text) = s.texts.last() {
-                for line in text.lines().filter(|l| !l.trim().is_empty()).take(TEXT_LINES) {
-                    let _ = writeln!(out, "        | {line}");
-                }
+            show_text(&mut out, s.texts.last());
+        }
+        for o in &s.others {
+            let title = o.title.as_deref().unwrap_or("");
+            let note = o.note.as_deref().map(|n| format!("  [{n}]")).unwrap_or_default();
+            let _ = writeln!(out, "          not active: {}{}  {title}{note}", on(&o.monitor, ""), o.exe);
+            if options.text {
+                show_text(&mut out, o.texts.last());
             }
         }
     }
