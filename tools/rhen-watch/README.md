@@ -96,7 +96,7 @@ rhen-watch stop; rhen-watch install           # or Restart recording in the sett
 - **Removed before writing**: private keys, access tokens, labelled passwords and codes, payment card numbers, long random strings, and the query, fragment and sign-in parts of web addresses. This is pattern matching, some of it on text read from pixels, so **it can miss**.
 - **Where it goes**: the `content` table in `activity.db` on this PC. Nothing is sent anywhere. `report` lists the titles longest in front; `timeline` shows them in order, with the other monitors under each line, and `--text` or `--at HH:MM` shows the screen text too. `wipe --yes` deletes it with the rest.
 
-Treat the database as you would a record of your screen. Anything shown in a normal window can be in it: messages, documents, other people's words. Chrome's incognito windows cannot be told apart on Windows and are read like any other, so add a program to `content.skip_apps` or pause from the tray when that matters. A game that is not on the list and runs in a window is read like any other program. A program on a second monitor is read even though you may not be looking at it.
+Treat the database as you would a record of your screen. Anything shown in a normal window can be in it: messages, documents, other people's words. Some browsers do not mark a private window in its title on Windows; those are read like any other, so add a program to `content.skip_apps` or pause from the tray when that matters. A game that is not on the list and runs in a window is read like any other program. A program on a second monitor is read even though you may not be looking at it.
 
 ## Categories and "your day at the PC"
 

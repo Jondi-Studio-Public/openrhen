@@ -304,7 +304,7 @@ Do not file these as bugs. They are known and written down.
 - Gamepad and video input read as idle. Only keyboard and mouse count as input.
 - One browser is one app unless titles or screen text are on.
 - Screen text has reading mistakes, covers only the window in front and the top window of each other monitor, and misses what was on screen between looks.
-- Chrome's incognito windows cannot be told apart and are read like any other.
+- A browser that does not mark private windows in their title cannot be told apart, and they are read like any other.
 - Redaction is pattern matching and can miss a secret.
 - Titles and screen text are Windows only.
 - A minimised window keeps its app time while it is the foreground window.

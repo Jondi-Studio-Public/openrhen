@@ -84,7 +84,7 @@ Bump `version` in `tools/rhen-watch/Cargo.toml`, merge, then push the tag `rhen-
 - A plain Windows program that draws without a back buffer can be pictured mid-draw, giving a partial read until the next look.
 - A picture is recognised in bands of at most 1080 rows, because Windows.Media.Ocr returned nothing for whole 3840 by 2160 test pictures with small text. Columns are not split, and text much taller than the 64 row overlap could be lost on a boundary.
 - Reading a large window takes a picture of it in memory: a 4K window costs tens of megabytes for a fraction of a second at every look.
-- Chrome's incognito windows carry no mark in their title on Windows, so they are read like any other. The private-window check matches title wording, so a localised browser may not be spotted.
+- Some browsers' private windows carry no mark in their title on Windows, so they are read like any other. The private-window check matches title wording, so a localised browser may not be spotted.
 - Redaction is pattern matching on text and can miss a secret, especially one misread by OCR.
 - A game that is not on the list and runs in a window is read like any other program; a full screen Direct3D one is not.
 - A video or other moving picture changes the hash every time, so it is recognised again at each interval.

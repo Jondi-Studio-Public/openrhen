@@ -159,7 +159,7 @@ pub fn clean_title(raw: &str) -> String {
     words.join(" ").chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect()
 }
 
-/// A browser window that says it is private. Chrome's incognito windows do not say so on Windows, so they
+/// A browser window that says it is private. Some browsers' private windows do not say so on Windows, so they
 /// cannot be told apart.
 pub fn is_private_window(title: &str) -> bool {
     ["InPrivate", "Private Browsing", "(Incognito)", "(Private)"]

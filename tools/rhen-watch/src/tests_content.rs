@@ -81,8 +81,8 @@ fn titles_lose_spinners_and_private_windows_are_spotted() {
     assert_eq!(clean_title("\u{2807} Building   the thing "), "Building the thing");
     assert_eq!(clean_title("✳ Task"), "Task");
     assert_eq!(clean_title("a\u{1b}[2Jb\u{7}"), "a[2Jb");
-    assert!(is_private_window("New tab - InPrivate - Microsoft Edge"));
-    assert!(is_private_window("Example — Mozilla Firefox Private Browsing"));
+    assert!(is_private_window("New tab - InPrivate - Browser"));
+    assert!(is_private_window("Example — Browser Private Browsing"));
     assert!(!is_private_window("Private equity explained - Browser"));
 }
 
