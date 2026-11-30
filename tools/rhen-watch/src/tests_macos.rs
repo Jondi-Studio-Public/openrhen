@@ -133,6 +133,7 @@ fn the_engine_records_the_declared_category_and_keeps_the_raw_type() {
             class: String::new(),
             exe: Some("com.example.editor".into()),
             declared: Some("public.app-category.developer-tools".into()),
+            window: 0,
         }),
     );
     let attrs = step

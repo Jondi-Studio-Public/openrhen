@@ -138,6 +138,31 @@ Start it from the Start menu entry `rhen-watch` (or the tray icon's Open setting
 
 Pause and resume from the window work because, on a real logon, the scheduled-task agent and your own windows are both on the interactive desktop (WinSta0) of your session. CI cannot show this: the task agent there runs on a window station its shell cannot see, so CI checks the same message path against a second agent it starts itself.
 
+## 3b. Window titles and screen text
+
+Off by default. Check them only if you want them on. Do this with no game open.
+
+```powershell
+& $rw config set collectors.title true
+& $rw config set collectors.ocr true
+& $rw stop
+```
+
+Wait for the agent to stop (as in step 3), then `& $rw install`.
+
+| Step | What you do | Expected |
+| --- | --- | --- |
+| Titles | Switch between a document, a browser tab and another app, 10 s each. Run `& $rw timeline`. | One line per window title, with the time and how long. |
+| Screen text | Keep a window with readable text in front for 40 s. Run `& $rw timeline --at (Get-Date -Format HH:mm)`. | Its text under the line, with some reading mistakes. |
+| Other monitors | With two or more monitors, leave a different readable window on each for 40 s, then click between them. Run `& $rw timeline --at (Get-Date -Format HH:mm)`. | `[active on monitor n (DISPLAYm)]` on the line for the window in front, `not active:` lines for the others, moving as you click. |
+| Private window | Open an InPrivate or Private Browsing window for 20 s. | `[private window]`, and no title or text from it. |
+| Password manager | Open one that is in `content.skip_apps`. | `[skipped app]`, nothing from it. |
+| Secrets | Put a made-up line `password: not-a-real-one` in a text file and leave it in front for 40 s. | The text shows `password: [redacted]`. |
+| Paused and locked | Pause from the tray for a minute; later lock the PC for a minute. | Nothing from those minutes. |
+| Focus | While it records, type normally for ten minutes. | No flicker, no lost keystrokes, no window moving or coming forward. |
+| Cost | After an hour, run `& $rw report`. | The `Agent cost` line, and how long reading a window took. Note both. |
+| Off again | Set both to `false`, restart. | No new titles or text. |
+
 ## 4. Day 1
 
 Use the PC normally. At each step, wait the stated time, then run `& $rw report` and look for the line shown. Times are examples; yours will differ by a minute or so.
@@ -157,7 +182,7 @@ Use the PC normally. At each step, wait the stated time, then run `& $rw report`
 Rules for reading the report:
 
 - A suspend you did by sleeping is `Suspended`, not a gap. A `Gaps` section appears only after a kill or a crash.
-- `Agent cost` should show under 1% CPU and under 50 MB.
+- `Agent cost` should show under 1% CPU and under 50 MB with titles and screen text off (with them on it is higher; see the architecture document).
 - The shell windows (taskbar, Alt-Tab, Start) must never appear as apps.
 
 ## 5. Kill test
@@ -213,7 +238,7 @@ Use the PC as normal for a week, with the agent installed. Each day:
 
 Check:
 
-- `Agent cost` shows `CPU:` under 1% of one core on average, and `memory:` under 50 MB peak working set.
+- `Agent cost` shows `CPU:` under 1% of one core on average, and `memory:` under 50 MB peak working set. These limits are for titles and screen text off.
 - After an overnight shutdown the day is not marked `(partial: ... min unknown)`.
 - `database:` grows slowly. Write down the size on day 1 and day 7.
 - Several days at once:
@@ -239,7 +264,7 @@ Copy-Item "$env:LOCALAPPDATA\rhen-watch\rhen-watch.log*" $out
 
 `export` prints the path and the size. Send the folder.
 
-The database holds the exe name of every app you used. Read `report.txt` before you share anything.
+The database holds the exe name of every app you used and, if you turned them on, window titles and the text that was on your screen. Read `report.txt` before you share anything, and share `activity.db` only if you are content for the reader to see all of that.
 
 ## 9. Uninstall and purge
 
@@ -277,7 +302,11 @@ The output lists each file with `deleted ...`. If you put your own files in the 
 Do not file these as bugs. They are known and written down.
 
 - Gamepad and video input read as idle. Only keyboard and mouse count as input.
-- One browser is one app. The report cannot tell what you did in it.
+- One browser is one app unless titles or screen text are on.
+- Screen text has reading mistakes, covers only the window in front and the top window of each other monitor, and misses what was on screen between looks.
+- A browser that does not mark private windows in their title cannot be told apart, and they are read like any other.
+- Redaction is pattern matching and can miss a secret.
+- Titles and screen text are Windows only.
 - A minimised window keeps its app time while it is the foreground window.
 - The UAC secure desktop is invisible to the agent.
 - Games are matched by exe name only.

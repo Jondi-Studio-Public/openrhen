@@ -233,6 +233,7 @@ fn lookup_pid(pid: i32) -> Fg {
             class: String::new(),
             exe: identity(bundle.as_deref(), exe.as_deref()),
             declared,
+            window: 0,
         }
     })
 }

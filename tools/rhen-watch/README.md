@@ -32,7 +32,7 @@ Open `rhen-watch` from the Start menu, the tray icon's Open settings, or `rhen-w
 
 - **Overview**: whether it is recording, paused, has problems or is not running (and why it did not start), Pause or Resume, Stop recording, Start recording, today's report, and Open data folder. If nothing is running, opening the window does not start anything; Start recording does, through the scheduled task when there is one. An agent started by a version before 0.2.0 shows as running but cannot be controlled from the window; quit it from its tray icon once.
 - **Apps**: apps with no category yet, longest in front first. Pick one, choose or type a category, press Set: it writes your `categories.toml` the way `categories set` does. The built-in app table is not touched. It takes effect when recording restarts (Restart recording).
-- **Settings**: Start with Windows (the two tasks, or the Run entry when they cannot be registered; unticking removes both, so it also turns off restart after a crash, and rhen-watch stays closed after you log off), Keep data (Forever or a number of days; a shorter choice says how many recorded events it would delete and asks first) and the idle threshold. Apply checks everything first and refuses to write if `config.toml` is already broken. These are read when the agent starts, so Apply offers Restart recording.
+- **Settings**: Start with Windows (the two tasks, or the Run entry when they cannot be registered; unticking removes both, so it also turns off restart after a crash, and rhen-watch stays closed after you log off), Keep data (Forever or a number of days; a shorter choice says how much recorded data it would delete and asks first), the idle threshold, and [Record window titles and Record the text on screen](#window-titles-and-screen-text). Apply checks everything first and refuses to write if `config.toml` is already broken. These are read when the agent starts, so Apply offers Restart recording.
 
 The window talks to the agent only through its hidden window (pause and resume), the stop event (stop and restart), the run lock and a small `state.txt` the agent keeps in the data folder. It has no network code, and there is no server setting in it: rhen-watch has no uploader, so there is nothing to connect. `install` and `uninstall` close an open window first and change nothing if it will not close. `rhen-watchw.exe app --smoke` builds the window without showing it and checks its controls (CI uses it).
 
@@ -57,6 +57,8 @@ cargo build --release
 .\target\release\rhen-watch.exe report           # today
 .\target\release\rhen-watch.exe report --day 2026-11-06
 .\target\release\rhen-watch.exe report --from 2026-11-06 --to 2026-11-12   # several days, one after another
+.\target\release\rhen-watch.exe timeline         # what was in front today, and when (--day D picks another day)
+.\target\release\rhen-watch.exe timeline --at 21:30   # the minutes around a time, with the text read from the screen
 .\target\release\rhen-watch.exe export $env:USERPROFILE\Desktop\activity-copy.db   # safe copy while it runs; never overwrites
 .\target\release\rhen-watch.exe status
 .\target\release\rhen-watch.exe config init      # writes config.toml with every default
@@ -71,11 +73,30 @@ Data lives in `%LOCALAPPDATA%\rhen-watch` (`activity.db`, `config.toml`, and `ca
 
 ## What it records by default
 
-The executable name of the foreground app (for example `chrome.exe`) and its category, idle intervals (no input for 120 s), lock and unlock, logon and logoff, remote sessions, suspend and resume, display on and off, and AC or battery. It does not read window titles, URLs, screen text or images, and does not look at keyboard or mouse content: it asks Windows only how long ago the last input was, and from that keeps, per minute and per app, how long it watched and how much of that had input (in 5 s slots; never which keys, never what was typed). Titles and OCR are not built yet; turning them on in the config is an error.
+The executable name of the foreground app (for example `chrome.exe`) and its category, idle intervals (no input for 120 s), lock and unlock, logon and logoff, remote sessions, suspend and resume, display on and off, and AC or battery. By default it does not read window titles, screen text or images (see the next section to turn titles and screen text on), and it never looks at keyboard or mouse content: it asks Windows only how long ago the last input was, and from that keeps, per minute and per app, how long it watched and how much of that had input (in 5 s slots; never which keys, never what was typed).
 
 Executable names alone can say a lot (a game, a medical app, a dating app). Treat `activity.db` as private and do not share it or a report without reading it first.
 
-Retention is `permanent` by default; set `[retention] events = 90` (days) to delete older rows once a day (`rhen-watch config set retention.events 90`). `retention.input_buckets` does the same for the per-minute input tally.
+Retention is `permanent` by default; set `[retention] events = 90` (days) to delete older rows once a day (`rhen-watch config set retention.events 90`). `retention.input_buckets` does the same for the per-minute input tally, and `retention.content` for window titles and screen text.
+
+## Window titles and screen text
+
+The program name says which app was in front, not what you were doing in it. Two settings, both off until you turn them on (Windows only), record that:
+
+```powershell
+rhen-watch config set collectors.title true   # window titles
+rhen-watch config set collectors.ocr true     # the text on those windows
+rhen-watch stop; rhen-watch install           # or Restart recording in the settings window, where both are checkboxes
+```
+
+- **Which windows**: the window in front, which marks its monitor as the active one, and the window on top of each other monitor, saved as not active. Rows name the monitor by its place counted from the left and by the name Windows gives it, as in `monitor 1 (DISPLAY2)`.
+- **Titles** are written when they change (spinners are stripped, and a title that keeps changing is written at most every 3 s).
+- **Screen text** is read one window at a time, with the text recognition built into Windows: 2 s after a window or title change, then every `content.interval_secs` (30) for the window in front and a quarter as often for the other monitors, half as often again while idle. An unchanged picture is not read again, and text that is nearly the same as the last is not written again. The picture is held in memory and dropped; no image is ever written to disk.
+- **Never read**: a listed game on any monitor; anything at all while a listed game or a program that cannot be named is in front, while paused, locked, asleep or with the display off; programs in `content.skip_apps` (common password managers and the Windows sign-in prompt by default); InPrivate and Private Browsing windows. These last two leave a `withheld` row. A full screen Direct3D program, a window that is not responding and a picture that is all one colour leave an `unreadable` row.
+- **Removed before writing**: private keys, access tokens, labelled passwords and codes, payment card numbers, long random strings, and the query, fragment and sign-in parts of web addresses. This is pattern matching, some of it on text read from pixels, so **it can miss**.
+- **Where it goes**: the `content` table in `activity.db` on this PC. Nothing is sent anywhere. `report` lists the titles longest in front; `timeline` shows them in order, with the other monitors under each line, and `--text` or `--at HH:MM` shows the screen text too. `wipe --yes` deletes it with the rest.
+
+Treat the database as you would a record of your screen. Anything shown in a normal window can be in it: messages, documents, other people's words. Some browsers do not mark a private window in its title on Windows; those are read like any other, so add a program to `content.skip_apps` or pause from the tray when that matters. A game that is not on the list and runs in a window is read like any other program. A program on a second monitor is read even though you may not be looking at it.
 
 ## Categories and "your day at the PC"
 

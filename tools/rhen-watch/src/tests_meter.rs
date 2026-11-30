@@ -255,6 +255,7 @@ fn front(exe: &str) -> Signal {
         class: "Chrome_WidgetWin_1".into(),
         exe: Some(exe.into()),
         declared: None,
+        window: 0,
     })
 }
 
@@ -302,6 +303,7 @@ fn an_unreadable_foreground_is_attributed_to_the_empty_exe() {
             class: "X".into(),
             exe: None,
             declared: None,
+            window: 0,
         }),
     );
     poll(&mut e, 1_001_000, 60_000);
@@ -576,9 +578,9 @@ fn purge_deletes_old_buckets_only_when_input_buckets_retention_says_so() {
     )
     .unwrap();
     let permanent = Config::parse("").unwrap();
-    assert_eq!(crate::retention::purge(&s, &permanent, 101 * day).unwrap(), (0, 0, 0));
+    assert_eq!(crate::retention::purge(&s, &permanent, 101 * day).unwrap(), (0, 0, 0, 0));
     let cfg = Config::parse("[retention]\ninput_buckets = 30\n").unwrap();
-    assert_eq!(crate::retention::purge(&s, &cfg, 101 * day).unwrap(), (0, 0, 1));
+    assert_eq!(crate::retention::purge(&s, &cfg, 101 * day).unwrap(), (0, 0, 1, 0));
     assert_eq!(s.buckets_between(0, i64::MAX).unwrap().len(), 1);
 }
 
@@ -625,6 +627,7 @@ impl Sys for RigSys {
             class: "Chrome_WidgetWin_1".into(),
             exe: Some(self.3.get().into()),
             declared: None,
+            window: 0,
         }
     }
     fn current_foreground(&self) -> Option<Fg> {
@@ -632,6 +635,7 @@ impl Sys for RigSys {
             class: "Chrome_WidgetWin_1".into(),
             exe: Some(self.3.get().into()),
             declared: None,
+            window: 0,
         })
     }
     fn proc_stats(&self) -> (i64, i64) {

@@ -490,6 +490,12 @@ pub const SHELL_PAIRS: &[(&str, &str)] = &[
 /// rhen-watch's own settings window is not something the user did on the PC.
 pub const SHELL_EXES: &[&str] = &["lockapp.exe", "rhen-watchw.exe", "rhen-watch.exe"];
 
+/// A window on top of a monitor that says nothing about what the monitor shows: the shell's own, and the desktop
+/// itself. Used only for the monitors that are not active; a desktop in front is still recorded.
+pub fn is_empty_screen(class: &str, exe: Option<&str>) -> bool {
+    is_shell_window(class, exe) || ["progman", "workerw"].iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+
 pub fn is_shell_window(class: &str, exe: Option<&str>) -> bool {
     let class = class.to_ascii_lowercase();
     SHELL_CLASSES.contains(&class.as_str())

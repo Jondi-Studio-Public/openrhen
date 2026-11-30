@@ -119,6 +119,9 @@ fn record(
             "category \"{category}\" has no group, so it counts as other (add it under [group] in categories.toml)"
         ));
     }
+    if cfg.collectors.title || cfg.collectors.ocr {
+        crate::log::warn("collectors.title and collectors.ocr read nothing on macOS yet; only Windows has them");
+    }
     if cfg.collectors.idle && !cfg.collectors.foreground {
         crate::log::warn(
             "collectors.idle needs collectors.foreground (a game in front could not be spotted), so idle and input are not recorded",

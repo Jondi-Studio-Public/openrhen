@@ -89,6 +89,19 @@ pub struct BucketRow {
     pub input_ms: i64,
 }
 
+/// One title or one look at the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentRow {
+    pub event_id: String,
+    pub ts: Ms,
+    pub kind: String,
+    pub exe: String,
+    pub monitor: String,
+    pub active: bool,
+    pub text: String,
+    pub took_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MetricRow {
     pub minute_ts: Ms,
@@ -191,7 +204,20 @@ impl Store {
                input_ms    INTEGER NOT NULL,
                tz_offset_min INTEGER,
                PRIMARY KEY (minute_ts, exe, run)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS content (
+               id       TEXT PRIMARY KEY,
+               event_id TEXT NOT NULL,
+               ts       INTEGER NOT NULL,
+               kind     TEXT NOT NULL,
+               exe      TEXT NOT NULL,
+               monitor  TEXT NOT NULL,
+               active   INTEGER NOT NULL,
+               text     TEXT NOT NULL,
+               took_ms  INTEGER,
+               tz_offset_min INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS content_by_ts ON content (ts);",
         )?;
         conn.pragma_update(None, "secure_delete", "ON")?;
         // A v1 file (or a v2 file from a build before the column) gains it; idempotent, so a half-applied
@@ -316,6 +342,24 @@ impl Store {
                         "INSERT INTO input_buckets (minute_ts, exe, run, observed_ms, input_ms, tz_offset_min) VALUES (?1,?2,?3,?4,?5,?6)
                          ON CONFLICT(minute_ts, exe, run) DO UPDATE SET observed_ms=excluded.observed_ms, input_ms=excluded.input_ms",
                         params![minute_ts, exe, *run as i64, observed_ms, input_ms, offset_for(&tz, *minute_ts, now)],
+                    )?;
+                }
+                Op::Content {
+                    id,
+                    event_id,
+                    ts,
+                    kind,
+                    exe,
+                    monitor,
+                    active,
+                    text,
+                    took_ms,
+                } => {
+                    let offset = offset_for(&tz, *ts, now);
+                    tx.execute(
+                        "INSERT OR IGNORE INTO content (id, event_id, ts, kind, exe, monitor, active, text, took_ms, tz_offset_min)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                        params![id, event_id, ts, kind, exe, monitor, active, text, took_ms, offset],
                     )?;
                 }
                 Op::Meta { key, value } => {
@@ -548,6 +592,48 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))?;
         Ok(rows.filter_map(Result::ok).filter_map(|(e, d)| e.map(|e| (e, d))).collect())
+    }
+
+    /// False for a database no build with titles and screen text has opened for writing (`report` opens
+    /// read-only and creates nothing).
+    pub fn has_content(&self) -> bool {
+        has_column(&self.conn, "content", "text").unwrap_or(false)
+    }
+
+    /// Titles and screen text read in `[from, to)`, oldest first.
+    pub fn content_between(&self, from: Ms, to: Ms) -> rusqlite::Result<Vec<ContentRow>> {
+        if !self.has_content() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, ts, kind, exe, monitor, active, text, took_ms FROM content
+                 WHERE ts >= ?1 AND ts < ?2 ORDER BY ts, rowid",
+        )?;
+        let rows = stmt.query_map(params![from, to], |r| {
+            Ok(ContentRow {
+                event_id: r.get(0)?,
+                ts: r.get(1)?,
+                kind: r.get(2)?,
+                exe: r.get(3)?,
+                monitor: r.get(4)?,
+                active: r.get(5)?,
+                text: r.get(6)?,
+                took_ms: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn count_content_before(&self, cutoff: Ms) -> rusqlite::Result<i64> {
+        if !self.has_content() {
+            return Ok(0);
+        }
+        self.conn
+            .query_row("SELECT COUNT(*) FROM content WHERE ts < ?1", params![cutoff], |r| r.get(0))
+    }
+
+    pub fn purge_content_before(&self, cutoff: Ms) -> rusqlite::Result<usize> {
+        self.conn.execute("DELETE FROM content WHERE ts < ?1", params![cutoff])
     }
 
     /// The end of the oldest stored event: nothing older survives retention.

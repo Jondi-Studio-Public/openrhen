@@ -36,9 +36,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, GUID};
 
 use crate::app_model::{self, AGENT_WINDOW_CLASS, APP_WINDOW_CLASS};
+use crate::categories::is_empty_screen;
+use crate::content::{ShotDone, ShotRequest};
 use crate::engine::{Fg, PowerEvt, SessionEvt};
 use crate::model::Ms;
-use crate::runner::{Control, Raw, Sys};
+use crate::platform::windows_screen as screen;
+use crate::runner::{Control, Raw, Screen, Sys};
 use crate::tray::{
     ID_FOLDER, ID_QUIT, ID_SETTINGS, ID_STATUS, ID_TOGGLE, TRAY_MSG_OFFSET, TRAY_REFRESH_MSG_OFFSET, TrayAction, TrayIcon, action_for,
     icon_for, should_balloon,
@@ -137,6 +140,26 @@ impl WinSys {
     }
 
     /// For a UWP frame window, the pid of the real app's child window, when it has appeared.
+    /// The program of a window on another monitor, remembered so that a look every second does not list every
+    /// process each time. A store app whose own process is not found yet is unknown, and asked about again.
+    fn known_exe(hwnd: HWND) -> Option<String> {
+        static KNOWN: std::sync::Mutex<Vec<(usize, u32, String)>> = std::sync::Mutex::new(Vec::new());
+        let pid = Self::pid_of(hwnd);
+        let mut known = KNOWN.lock().ok()?;
+        if let Some((_, _, exe)) = known.iter().find(|(w, p, _)| *w == hwnd as usize && *p == pid) {
+            return Some(exe.clone());
+        }
+        let mut exe = Self::exe_of(pid)?;
+        if exe == "applicationframehost.exe" {
+            exe = Self::uwp_child_pid(hwnd, pid).and_then(Self::exe_of)?;
+        }
+        if known.len() >= 128 {
+            known.clear();
+        }
+        known.push((hwnd as usize, pid, exe.clone()));
+        Some(exe)
+    }
+
     fn uwp_child_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
         unsafe extern "system" fn each(child: HWND, lparam: LPARAM) -> BOOL {
             let (host, out) = unsafe { &mut *(lparam as *mut (u32, Option<u32>)) };
@@ -202,7 +225,45 @@ impl Sys for WinSys {
             class,
             exe,
             declared: None,
+            window: hwnd as usize,
         }
+    }
+
+    fn in_front(&self, window: usize) -> bool {
+        screen::in_front(window)
+    }
+
+    fn window_title(&self, window: usize) -> Option<String> {
+        screen::title(window)
+    }
+
+    fn start_shot(&self, request: ShotRequest) -> bool {
+        screen::start(request)
+    }
+
+    fn take_shot(&self) -> Option<ShotDone> {
+        screen::take()
+    }
+
+    fn monitor_of(&self, window: usize) -> String {
+        screen::monitor_of(window)
+    }
+
+    fn screens(&self) -> Vec<Screen> {
+        let mut screens: Vec<Screen> = Vec::new();
+        for (monitor, window) in screen::candidates() {
+            if screens.iter().any(|s| s.monitor == monitor) {
+                continue;
+            }
+            let hwnd = window as HWND;
+            let class = Self::class_of(hwnd);
+            let exe = Self::known_exe(hwnd);
+            // The desktop and taskbar are on every monitor and say nothing about it.
+            if !is_empty_screen(&class, exe.as_deref()) {
+                screens.push(Screen { monitor, window, exe });
+            }
+        }
+        screens
     }
 
     fn current_foreground(&self) -> Option<Fg> {

@@ -68,6 +68,9 @@ const IDC_IDLE_NOTE: i32 = 137;
 const IDC_APPLY: i32 = 138;
 const IDC_RESTART_SETTINGS: i32 = 139;
 const IDC_STATUS_SETTINGS: i32 = 140;
+const IDC_TITLES: i32 = 141;
+const IDC_OCR: i32 = 142;
+const IDC_READING_NOTE: i32 = 143;
 
 const TAB_OVERVIEW: i32 = 0;
 const TAB_APPS: i32 = 1;
@@ -228,16 +231,40 @@ fn controls() -> Vec<Ctl> {
                 (252, 188, 372, 20),
             )
         },
-        ctl(IDC_APPLY, TAB_SETTINGS, "BUTTON", "Apply", push, (16, 236, 110, 28)),
+        ctl(
+            IDC_TITLES,
+            TAB_SETTINGS,
+            "BUTTON",
+            app_model::TITLE_LABEL,
+            BS_AUTOCHECKBOX | WS_TABSTOP as i32,
+            (16, 226, 300, 22),
+        ),
+        ctl(
+            IDC_OCR,
+            TAB_SETTINGS,
+            "BUTTON",
+            app_model::OCR_LABEL,
+            BS_AUTOCHECKBOX | WS_TABSTOP as i32,
+            (16, 252, 300, 22),
+        ),
+        ctl(
+            IDC_READING_NOTE,
+            TAB_SETTINGS,
+            "STATIC",
+            app_model::READING_NOTE,
+            label,
+            (36, 278, 588, 52),
+        ),
+        ctl(IDC_APPLY, TAB_SETTINGS, "BUTTON", "Apply", push, (16, 332, 110, 28)),
         ctl(
             IDC_RESTART_SETTINGS,
             TAB_SETTINGS,
             "BUTTON",
             "Restart recording",
             push,
-            (134, 236, 170, 28),
+            (134, 332, 170, 28),
         ),
-        ctl(IDC_STATUS_SETTINGS, TAB_SETTINGS, "STATIC", "", label, (16, 276, 608, 70)),
+        ctl(IDC_STATUS_SETTINGS, TAB_SETTINGS, "STATIC", "", label, (16, 372, 608, 70)),
     ];
     for c in &mut v {
         c.ex_style |= 0;
@@ -731,8 +758,14 @@ fn autostart_choice() -> Option<bool> {
 }
 
 fn apply_settings() {
+    let ticked = |id| send(id, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED;
     let plan = match app_model::plan_settings(&get_text(IDC_KEEP), &get_text(IDC_IDLE)) {
-        Ok(p) => p,
+        // A box that could not be filled from the file is disabled and says nothing about it.
+        Ok(p) => SettingsPlan {
+            title: is_enabled(IDC_TITLES).then(|| ticked(IDC_TITLES)),
+            ocr: is_enabled(IDC_OCR).then(|| ticked(IDC_OCR)),
+            ..p
+        },
         Err(e) => {
             set_text(IDC_STATUS_SETTINGS, &e);
             return;
@@ -839,6 +872,11 @@ fn fill_settings(data: &Result<SettingsData, String>, autostart: &AutostartState
         Ok(d) => {
             set_text(IDC_KEEP, &keep_label(d.keep));
             set_text(IDC_IDLE, &d.idle_secs.to_string());
+            for (id, on) in [(IDC_TITLES, d.title), (IDC_OCR, d.ocr)] {
+                let check = if on { BST_CHECKED } else { BST_UNCHECKED };
+                send(id, BM_SETCHECK, check as usize, 0);
+                enable(id, true);
+            }
             enable(IDC_KEEP, true);
             enable(IDC_IDLE, true);
         }
@@ -850,6 +888,8 @@ fn fill_settings(data: &Result<SettingsData, String>, autostart: &AutostartState
             );
             enable(IDC_KEEP, false);
             enable(IDC_IDLE, false);
+            enable(IDC_TITLES, false);
+            enable(IDC_OCR, false);
         }
     }
     let check = match autostart {

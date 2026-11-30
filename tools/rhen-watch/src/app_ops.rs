@@ -86,6 +86,8 @@ pub fn set_category(dir: &Path, exe: &str, category: &str) -> Result<String, Str
 pub struct SettingsData {
     pub keep: Keep,
     pub idle_secs: u64,
+    pub title: bool,
+    pub ocr: bool,
 }
 
 /// The settings the Settings tab shows. A broken `config.toml` is an error here: the window says so rather than
@@ -96,6 +98,8 @@ pub fn load_settings(dir: &Path) -> Result<SettingsData, String> {
     Ok(SettingsData {
         keep: keep_from_retention(&cfg.retention.events)?,
         idle_secs: cfg.idle_threshold_secs.unwrap_or(config::DEFAULT_IDLE_THRESHOLD_SECS),
+        title: cfg.collectors.title,
+        ocr: cfg.collectors.ocr,
     })
 }
 
@@ -113,11 +117,14 @@ pub fn retention_question(dir: &Path, keep: Keep, now: Ms) -> Result<Option<Stri
     let buckets = store
         .count_buckets_before(now - i64::from(days) * DAY_MS)
         .map_err(|e| e.to_string())?;
+    let content = store
+        .count_content_before(now - i64::from(days) * DAY_MS)
+        .map_err(|e| e.to_string())?;
     let oldest = store
         .earliest_event_end()
         .map_err(|e| e.to_string())?
         .map(|t| ((now - t) / DAY_MS).max(0));
-    Ok(crate::app_model::retention_confirm(keep, older, buckets, oldest))
+    Ok(crate::app_model::retention_confirm(keep, older, buckets, content, oldest))
 }
 
 /// Save the Settings tab. Everything is checked before anything is written, and a `config.toml` that is already
@@ -136,7 +143,7 @@ pub fn apply_settings(dir: &Path, plan: &SettingsPlan) -> Result<String, String>
     }
     Config::parse(&text)?.validate()?;
     config::write_atomic(&path, &text)?;
-    Ok("Saved. Retention and the idle threshold take effect when recording restarts.".to_string())
+    Ok("Saved. Changes here take effect when recording restarts.".to_string())
 }
 
 #[cfg(test)]
@@ -230,16 +237,21 @@ mod tests {
             load_settings(&dir).unwrap(),
             SettingsData {
                 keep: Keep::Forever,
-                idle_secs: 120
+                idle_secs: 120,
+                title: false,
+                ocr: false,
             }
         );
-        let plan = plan_settings("90 days", "300").unwrap();
+        let mut plan = plan_settings("90 days", "300").unwrap();
+        (plan.title, plan.ocr) = (Some(true), Some(true));
         apply_settings(&dir, &plan).unwrap();
         assert_eq!(
             load_settings(&dir).unwrap(),
             SettingsData {
                 keep: Keep::Days(90),
-                idle_secs: 300
+                idle_secs: 300,
+                title: true,
+                ocr: true,
             }
         );
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();

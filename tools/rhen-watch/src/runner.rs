@@ -6,9 +6,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 
 use crate::config::Config;
+use crate::content::{self, ShotDone, ShotRequest};
 use crate::engine::{Engine, Fg, PowerEvt, SessionEvt, Signal};
 use crate::model::{Ms, Op, SRC_AGENT, attrs};
 use crate::store::{MetricRow, Store};
+
+/// The window on top of one monitor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub monitor: String,
+    pub window: usize,
+    /// Lower-cased executable file name; `None` when the OS refused the lookup.
+    pub exe: Option<String>,
+}
 
 pub trait Sys {
     fn now_ms(&self) -> Ms;
@@ -22,6 +32,29 @@ pub trait Sys {
     fn proc_stats(&self) -> (i64, i64);
     /// (locked, remote) of this session as the OS reports it now; `locked` is `None` if it would not say.
     fn session_state(&self) -> (Option<bool>, bool);
+    // Titles and screen text. The defaults read nothing, which is what a platform without them does.
+    /// True when `window` is the window in front right now.
+    fn in_front(&self, _window: usize) -> bool {
+        false
+    }
+    fn window_title(&self, _window: usize) -> Option<String> {
+        None
+    }
+    /// Ask for the window's screen text; the answer comes later from `take_shot`. False: not taken.
+    fn start_shot(&self, _request: ShotRequest) -> bool {
+        false
+    }
+    fn take_shot(&self) -> Option<ShotDone> {
+        None
+    }
+    /// The OS name of the monitor `window` is on; empty when it would not say.
+    fn monitor_of(&self, _window: usize) -> String {
+        String::new()
+    }
+    /// The window on top of each monitor. Finding them reads nothing from any window.
+    fn screens(&self) -> Vec<Screen> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +106,8 @@ pub struct Runner<S: Sys> {
     warnings: u32,
     /// Signals were dropped: the session and foreground are re-read once the queue is empty.
     resync_pending: bool,
+    /// Titles and screen text; `None` when both collectors are off.
+    content: Option<content::Collector>,
 }
 
 /// Consecutive failed writes (about one per second) before the agent gives up.
@@ -84,7 +119,9 @@ const MAX_PENDING: usize = 20_000;
 impl<S: Sys> Runner<S> {
     pub fn new(sys: S, engine: Engine, store: Store, device: String, dropped: Arc<AtomicU64>, cfg: Config) -> Self {
         let now = sys.now_ms();
+        let content = cfg.content_settings().map(content::Collector::new);
         Self {
+            content,
             sys,
             engine,
             store,
@@ -145,11 +182,11 @@ impl<S: Sys> Runner<S> {
             ),
             (
                 "collectors",
-                json!({"foreground": c.foreground, "idle": c.idle, "session": c.session, "power": c.power}),
+                json!({"foreground": c.foreground, "idle": c.idle, "session": c.session, "power": c.power, "title": c.title, "ocr": c.ocr}),
             ),
             (
                 "retention",
-                json!({"events": retention.events, "metrics": retention.metrics, "input_buckets": retention.input_buckets}),
+                json!({"events": retention.events, "metrics": retention.metrics, "input_buckets": retention.input_buckets, "content": retention.content}),
             ),
             // A count only: the user's own game list is never written to the store.
             ("extra_games_count", json!(self.cfg.extra_games.len())),
@@ -227,12 +264,70 @@ impl<S: Sys> Runner<S> {
             Raw::Power(e) => Signal::Power(e),
             Raw::Control(c) => return self.control(c),
         };
-        self.feed(signal)
+        self.feed(signal)?;
+        self.content_step()
+    }
+
+    /// Read what the engine allows of the window in front and of the other monitors: a changed title, a due or
+    /// finished look at a screen.
+    fn content_step(&mut self) -> Result<(), String> {
+        let Some(content) = self.content.as_mut() else {
+            return Ok(());
+        };
+        let now = self.sys.now_ms();
+        let done = self.sys.take_shot();
+        let mut target = self.engine.content_target();
+        // The engine ignores the taskbar and the like, so its window may not be the one in front this moment.
+        let in_front = target.as_ref().is_some_and(|t| self.sys.in_front(t.window));
+        if let Some(t) = target.as_mut().filter(|_| in_front) {
+            t.monitor = self.sys.monitor_of(t.window);
+        }
+        let title = target.as_ref().filter(|_| in_front).and_then(|t| self.sys.window_title(t.window));
+        let mut ops = content.observe(now, target.as_ref(), title.as_deref());
+        // The other monitors are looked at only while the window in front may be: a game, a pause, a lock or an
+        // unknown program in front stops everything.
+        let mut others = Vec::new();
+        if let Some(front) = &target {
+            for screen in self.sys.screens() {
+                // With nothing really in front (the taskbar, say) no monitor is the active one.
+                if in_front && (screen.monitor == front.monitor || screen.window == front.window) {
+                    continue;
+                }
+                // A listed game is left alone: not even its title is asked for.
+                let Some(exe) = screen.exe.filter(|exe| self.engine.may_read(exe)) else {
+                    continue;
+                };
+                let title = self.sys.window_title(screen.window);
+                let seen = content::Target {
+                    event_id: front.event_id.clone(),
+                    exe,
+                    window: screen.window,
+                    monitor: screen.monitor,
+                };
+                others.push((seen, title));
+            }
+        }
+        ops.extend(content.observe_others(now, &others));
+        // After `observe`, so a window that has just turned private takes its answer with it.
+        if let Some(done) = done {
+            ops.extend(content.shot_done(done, self.engine.content_allowed()));
+        }
+        if let Some(request) = content.shot_wanted(now, in_front, self.engine.idle_open())
+            && !self.sys.start_shot(request)
+        {
+            content.shot_refused(now);
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.apply(now, ops)
     }
 
     /// The foreground collector is down: stop idle and input sampling, as when it is configured off.
     pub fn disable_idle(&mut self) {
         self.engine.disable_idle();
+        // Titles and screen text rest on the same promise: a game that cannot be spotted must not be read.
+        self.content = None;
     }
 
     /// `recording`, `paused`, or `degraded` (writes are failing); shown on the tray icon.
@@ -270,6 +365,12 @@ impl<S: Sys> Runner<S> {
 
     /// Called about once a second.
     pub fn tick(&mut self) -> Result<(), String> {
+        self.tick_signals()?;
+        // After the engine has seen this tick: a sleep or a freeze has closed what it was reading.
+        self.content_step()
+    }
+
+    fn tick_signals(&mut self) -> Result<(), String> {
         let now = self.sys.now_ms();
         let dropped = self.dropped.load(Ordering::Relaxed);
         if dropped > self.dropped_seen {
@@ -443,11 +544,11 @@ impl<S: Sys> Runner<S> {
         }
         let cfg = &self.cfg;
         match self.store.best_effort(|s| crate::retention::purge(s, cfg, now)) {
-            Ok((events, metrics, buckets)) => {
+            Ok((events, metrics, buckets, content)) => {
                 self.last_purge_day = day;
                 self.purge_failing = false;
                 self.purge_failed_at = None;
-                if events + metrics + buckets > 0 {
+                if events + metrics + buckets + content > 0 {
                     let _ = self.store.checkpoint();
                 }
             }

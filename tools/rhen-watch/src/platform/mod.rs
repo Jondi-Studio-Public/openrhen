@@ -12,4 +12,6 @@ pub mod windows_app;
 #[cfg(windows)]
 pub mod windows_install;
 #[cfg(windows)]
+pub mod windows_screen;
+#[cfg(windows)]
 pub mod windows_shortcut;

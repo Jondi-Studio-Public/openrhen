@@ -18,6 +18,8 @@ USAGE
   rhen-watch run [--for SECONDS]     record until Ctrl+C, `rhen-watch stop`, or SECONDS have passed
   rhen-watch stop                    ask a running agent to stop and flush
   rhen-watch report [--day YYYY-MM-DD | --from YYYY-MM-DD --to YYYY-MM-DD] [--utc-offset-minutes N]
+  rhen-watch timeline [--day YYYY-MM-DD] [--at HH:MM] [--text] [--all]
+                                     what was in front and when; --text adds the text read from the screen
   rhen-watch status                  paths, size, last heartbeat, row counts
   rhen-watch export PATH             copy the database to a new file (safe while the agent runs; never overwrites)
   rhen-watch config init|path|show   write the default config / print its path / list every setting
@@ -118,6 +120,7 @@ pub fn real_main(args: &[String]) -> Result<(), String> {
         Some("run") => cmd_run(&args[1..]),
         Some("stop") => cmd_stop(),
         Some("report") => cmd_report(&args[1..]),
+        Some("timeline") => cmd_timeline(&args[1..]),
         Some("status") => cmd_status(),
         Some("export") => cmd_export(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
@@ -594,6 +597,48 @@ pub fn report_days(
     Ok(out)
 }
 
+/// A clock time as minutes after midnight.
+pub fn parse_clock(v: &str) -> Result<i64, String> {
+    let bad = || "--at must look like 21:30".to_string();
+    let (h, m) = v.split_once(':').ok_or_else(bad)?;
+    let (h, m): (i64, i64) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
+    if !(0..24).contains(&h) || !(0..60).contains(&m) {
+        return Err(bad());
+    }
+    Ok(h * 60 + m)
+}
+
+/// `timeline [--day D] [--at HH:MM] [--text] [--all]`: what was in front, and when. `--at` shows the five minutes
+/// either side of that time, with the screen text.
+fn cmd_timeline(args: &[String]) -> Result<(), String> {
+    const AROUND_MS: Ms = 5 * 60_000;
+    let db = dir()?.join("activity.db");
+    if !db.exists() {
+        return Err("no database yet; run `rhen-watch run` first".into());
+    }
+    let tz = local_tz();
+    let now = now_ms();
+    let day = match flag_value(args, "--day")? {
+        Some(v) => parse_day(v)?,
+        None => tz.day_of(now),
+    };
+    let (mut from, mut to) = tz.day_window(day);
+    let mut options = crate::screen_report::TimelineOptions {
+        text: args.iter().any(|a| a == "--text"),
+        all: args.iter().any(|a| a == "--all"),
+    };
+    if let Some(v) = flag_value(args, "--at")? {
+        // Clock time on that day; on the two days a year the clocks change this can be an hour out.
+        let at = from + parse_clock(v)? * 60_000;
+        (from, to) = (at - AROUND_MS, at + AROUND_MS);
+        options.text = true;
+    }
+    let store = store::Store::open_read_only(&db).map_err(|e| e.to_string())?;
+    let open_until = store.last_heartbeat().map_err(|e| e.to_string())?.unwrap_or(now).min(now);
+    print!("{}", crate::screen_report::timeline(&store, &tz, from, to, open_until, options)?);
+    Ok(())
+}
+
 fn cmd_report(args: &[String]) -> Result<(), String> {
     let d = dir()?;
     // Settings first: a leftover [categories] table or a bad categories.toml is the more useful thing to hear.
@@ -775,6 +820,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if cfg.collectors.idle && !cfg.collectors.foreground {
         crate::log::warn(
             "collectors.idle needs collectors.foreground (a game in front could not be spotted), so idle and input are not recorded",
+        );
+    }
+    if (cfg.collectors.title || cfg.collectors.ocr) && !cfg.collectors.foreground {
+        crate::log::warn(
+            "collectors.title and collectors.ocr need collectors.foreground (a game in front could not be spotted), so nothing is read",
         );
     }
     let settings = engine::Settings {
