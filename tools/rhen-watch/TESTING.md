@@ -182,7 +182,7 @@ Use the PC normally. At each step, wait the stated time, then run `& $rw report`
 Rules for reading the report:
 
 - A suspend you did by sleeping is `Suspended`, not a gap. A `Gaps` section appears only after a kill or a crash.
-- `Agent cost` should show under 1% CPU and under 50 MB.
+- `Agent cost` should show under 1% CPU and under 50 MB with titles and screen text off (with them on it is higher; see the architecture document).
 - The shell windows (taskbar, Alt-Tab, Start) must never appear as apps.
 
 ## 5. Kill test
@@ -238,7 +238,7 @@ Use the PC as normal for a week, with the agent installed. Each day:
 
 Check:
 
-- `Agent cost` shows `CPU:` under 1% of one core on average, and `memory:` under 50 MB peak working set.
+- `Agent cost` shows `CPU:` under 1% of one core on average, and `memory:` under 50 MB peak working set. These limits are for titles and screen text off.
 - After an overnight shutdown the day is not marked `(partial: ... min unknown)`.
 - `database:` grows slowly. Write down the size on day 1 and day 7.
 - Several days at once:
